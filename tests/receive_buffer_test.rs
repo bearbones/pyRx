@@ -102,6 +102,21 @@ fn received_data_kept_without_a_limit_is_reported() {
             "if self.is_paused():\n    self.log()\nself.buffer += data",
         ),
         ("b''", "chunk: bytes = data\nself.buffer += chunk"),
+        (
+            "b''",
+            "joined = self.buffer + data\nself.buffer = b''\nself.feed()\nself.buffer = joined",
+        ),
+        (
+            "b''",
+            "if self.ready:\n    self.transport.pause_reading()\n    return\nself.buffer += data",
+        ),
+        (
+            "bytearray()",
+            "try:\n    self.buffer += data\n    self.feed()\nexcept ValueError:\n    self.buffer.clear()",
+        ),
+        ("b''", "self.buffer = data + self.buffer"),
+        ("b''", "self.buffer = self.buffer + data + b'\\n'"),
+        ("deque(maxlen=None)", "self.buffer.append(data)"),
         // An attribute with a similar name is not a call that closes.
         (
             "b''",
@@ -110,6 +125,10 @@ fn received_data_kept_without_a_limit_is_reported() {
     ] {
         assert_reported(initial, body);
     }
+    // The nested class measures its own buffer.
+    let members = "class Other:\n    def size(self):\n        return len(self.buffer)";
+    let nested = protocol("b''", "self.buffer += data", members);
+    assert_eq!(findings(&[("app.py", &nested)]).len(), 1);
     let twisted = "from twisted.internet.protocol import Protocol\nclass Body(Protocol):\n    data = b''\n    def dataReceived(self, chunk):\n        self.data += chunk\n";
     assert_eq!(findings(&[("app.py", twisted)]).len(), 1);
 }
@@ -180,6 +199,26 @@ fn limited_and_consumed_buffers_are_silent() {
         (
             "bytearray()",
             "self.buffer += data\nself.feed()\ndel self.buffer[:]",
+            "",
+        ),
+        (
+            "bytearray()",
+            "self.buffer += data\nif self.ready:\n    self.buffer.clear()\nelse:\n    self.buffer = self.buffer[-4096:]",
+            "",
+        ),
+        (
+            "bytearray()",
+            "self.buffer = bytearray()\nself.buffer.extend(data)",
+            "",
+        ),
+        (
+            "bytearray()",
+            "self.buffer += data\ndel self.buffer[:-4096]",
+            "",
+        ),
+        (
+            "[]",
+            "self.size = self.size + len(data)\nif self.size > 4096:\n    return\nself.buffer.append(data)",
             "",
         ),
         ("deque(maxlen=5)", "self.buffer.append(data)", ""),
