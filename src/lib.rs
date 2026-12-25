@@ -4,6 +4,7 @@ mod dict_guards;
 mod frameworks;
 pub mod indexer;
 pub mod morph;
+mod names;
 mod syntax;
 pub mod workspace;
 

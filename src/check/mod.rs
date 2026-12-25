@@ -1,4 +1,5 @@
 pub mod async_conc;
+mod decorators;
 mod dotenv;
 pub mod evidence;
 pub mod exceptions;
@@ -8,6 +9,7 @@ pub mod reachability;
 mod read_loops;
 mod source;
 pub mod sprawl;
+mod syntax;
 
 use crate::diff::parse_unified_diff;
 use crate::graph::ProgramIndex;
@@ -1040,20 +1042,32 @@ pub fn run_checks(
     }
 
     // Category C: Interprocedural Exception & Error-Boundary
-    if cfg.enabled_checks.contains("uncaught-exception-escape") {
+    let follows_decorators = ["uncaught-exception-escape", "exception-contract-divergence"]
+        .iter()
+        .any(|check| cfg.enabled_checks.contains(*check));
+    let guards = follows_decorators.then(|| decorators::DecoratorGuards::new(index));
+    if let Some(guards) = guards
+        .as_ref()
+        .filter(|_| cfg.enabled_checks.contains("uncaught-exception-escape"))
+    {
         let sev = cfg.severities["uncaught-exception-escape"];
         let check_main = cfg.option_bool("uncaught-exception-escape", "check_main", false);
-        raw_findings.extend(exceptions::check_uncaught_exception_escape_with_options(
-            index, sev, check_main,
+        raw_findings.extend(exceptions::uncaught_exception_escape(
+            index, sev, check_main, guards,
         ));
     }
     if cfg.enabled_checks.contains("broad-catch-swallow") {
         let sev = cfg.severities["broad-catch-swallow"];
         raw_findings.extend(exceptions::check_broad_catch_swallow(index, sev));
     }
-    if cfg.enabled_checks.contains("exception-contract-divergence") {
+    if let Some(guards) = guards
+        .as_ref()
+        .filter(|_| cfg.enabled_checks.contains("exception-contract-divergence"))
+    {
         let sev = cfg.severities["exception-contract-divergence"];
-        raw_findings.extend(exceptions::check_exception_contract_divergence(index, sev));
+        raw_findings.extend(exceptions::exception_contract_divergence(
+            index, sev, guards,
+        ));
     }
 
     // Category D: Async, Concurrency & Resource Discipline
@@ -1225,7 +1239,15 @@ pub fn run_checks(
             file: m.file.clone(),
             module: m.module_name.clone(),
             status: status_str.to_string(),
-            detail: check_failure.cloned().or_else(|| m.error_detail.clone()),
+            detail: check_failure
+                .cloned()
+                .or_else(|| m.error_detail.clone())
+                .or_else(|| {
+                    let reason = guards.as_ref()?.unavailable.get(&m.file)?;
+                    Some(format!(
+                        "exceptions handled by decorators not followed: {reason}"
+                    ))
+                }),
         });
     }
 

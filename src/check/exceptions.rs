@@ -1,3 +1,4 @@
+use crate::check::decorators::{DecoratorGuards, Leaving};
 use crate::check::evidence::{call_path, compact_path};
 use crate::check::{CheckSeverity, Finding};
 use crate::graph::ProgramIndex;
@@ -15,6 +16,15 @@ pub fn check_uncaught_exception_escape_with_options(
     index: &ProgramIndex,
     severity: CheckSeverity,
     check_main: bool,
+) -> Vec<Finding> {
+    uncaught_exception_escape(index, severity, check_main, &DecoratorGuards::new(index))
+}
+
+pub(super) fn uncaught_exception_escape(
+    index: &ProgramIndex,
+    severity: CheckSeverity,
+    check_main: bool,
+    guards: &DecoratorGuards,
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
 
@@ -35,15 +45,33 @@ pub fn check_uncaught_exception_escape_with_options(
             }
 
             // Walk reverse call graph from `ent` to see if `exc_type` escapes any non-test entry point
-            let mut queue: VecDeque<(String, Vec<CallEdge>)> = VecDeque::new();
+            let mut queue: VecDeque<(String, Vec<CallEdge>, bool)> = VecDeque::new();
             let mut visited = BTreeSet::new();
-            visited.insert(ent.qualified_name.clone());
-            queue.push_back((ent.qualified_name.clone(), Vec::new()));
+            let mut reported = BTreeSet::new();
+            visited.insert((ent.qualified_name.clone(), false, false));
+            queue.push_back((ent.qualified_name.clone(), Vec::new(), false));
 
-            while let Some((cur, rev_chain)) = queue.pop_front() {
+            while let Some((cur, rev_chain, replaced)) = queue.pop_front() {
+                // An exception raised while a decorator is applied does not pass the
+                // wrappers of the decorated function. The class of an exception that
+                // replaced the original is not followed, so no wrapper is known to
+                // handle it.
+                let while_decorating = rev_chain
+                    .last()
+                    .is_some_and(|edge| edge.kind == CallEdgeKind::Decorator);
+                let leaving = |at_boundary| {
+                    if while_decorating || replaced {
+                        Leaving::Same
+                    } else {
+                        guards.leaving(&cur, exc_type, at_boundary)
+                    }
+                };
                 if let Some(&cur_idx) = index.entity_by_qname.get(&cur) {
                     let cur_ent = &index.entities[cur_idx];
-                    if is_boundary_entry_point(cur_ent, check_main) {
+                    if is_boundary_entry_point(cur_ent, check_main)
+                        && leaving(true) != Leaving::Nothing
+                        && reported.insert(cur.clone())
+                    {
                         let mut forward_path = rev_chain.clone();
                         forward_path.reverse();
                         findings.push(Finding::new(
@@ -74,6 +102,11 @@ pub fn check_uncaught_exception_escape_with_options(
                     }
                 }
 
+                let to_callers = leaving(false);
+                if to_callers == Leaving::Nothing {
+                    continue;
+                }
+                let replaced = replaced || to_callers == Leaving::Replaced;
                 for edge in index.effective_callers(&cur) {
                     if edge.kind == CallEdgeKind::HigherOrderCallback {
                         continue;
@@ -83,10 +116,11 @@ pub fn check_uncaught_exception_escape_with_options(
                             continue;
                         }
                     }
-                    if visited.insert(edge.caller.clone()) {
+                    let decorates = edge.kind == CallEdgeKind::Decorator;
+                    if visited.insert((edge.caller.clone(), decorates, replaced)) {
                         let mut next_chain = rev_chain.clone();
                         next_chain.push(edge.clone());
-                        queue.push_back((edge.caller, next_chain));
+                        queue.push_back((edge.caller, next_chain, replaced));
                     }
                 }
             }
@@ -228,9 +262,17 @@ pub fn check_exception_contract_divergence(
     index: &ProgramIndex,
     severity: CheckSeverity,
 ) -> Vec<Finding> {
+    exception_contract_divergence(index, severity, &DecoratorGuards::new(index))
+}
+
+pub(super) fn exception_contract_divergence(
+    index: &ProgramIndex,
+    severity: CheckSeverity,
+    guards: &DecoratorGuards,
+) -> Vec<Finding> {
     let mut findings = Vec::new();
 
-    let transitive_raises = transitive_uncaught_raises(index);
+    let transitive_raises = transitive_uncaught_raises(index, guards);
 
     for (base_method, overrides) in &index.method_overrides {
         let base_raises = transitive_raises
@@ -320,39 +362,54 @@ pub fn check_exception_contract_divergence(
     findings
 }
 
-fn transitive_uncaught_raises(index: &ProgramIndex) -> BTreeMap<String, BTreeSet<String>> {
-    // Propagate each exception to a fixed point; each (symbol, exception) is visited once.
+fn transitive_uncaught_raises(
+    index: &ProgramIndex,
+    guards: &DecoratorGuards,
+) -> BTreeMap<String, BTreeSet<String>> {
+    // Propagate each exception to a fixed point. The flag tells whether a wrapper has
+    // replaced it with another one, which later wrappers are not known to handle.
     let mut summaries: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut visited = BTreeSet::new();
     let mut queue = VecDeque::new();
     for ent in &index.entities {
-        let set = summaries.entry(ent.qualified_name.clone()).or_default();
+        summaries.entry(ent.qualified_name.clone()).or_default();
         for raise in &ent.raises {
-            if !raise.is_caught_locally
-                && raise.exception_type.rsplit('.').next() != Some("NotImplementedError")
-                && set.insert(raise.exception_type.clone())
-            {
-                queue.push_back((ent.qualified_name.clone(), raise.exception_type.clone()));
-            }
-        }
-    }
-    while let Some((callee, exception)) = queue.pop_front() {
-        for edge in index.effective_callers(&callee) {
-            if edge.kind == CallEdgeKind::HigherOrderCallback
-                || index
-                    .contexts
-                    .get(edge.context_id as usize)
-                    .is_some_and(|ctx| call_site_catches(ctx, &exception))
+            let exception = &raise.exception_type;
+            if raise.is_caught_locally
+                || exception.rsplit('.').next() == Some("NotImplementedError")
             {
                 continue;
             }
-            if summaries
-                .entry(edge.caller.clone())
-                .or_default()
-                .insert(exception.clone())
-            {
-                queue.push_back((edge.caller, exception.clone()));
+            let leaving = guards.leaving(&ent.qualified_name, exception, false);
+            if leaving != Leaving::Nothing {
+                let replaced = leaving == Leaving::Replaced;
+                queue.push_back((ent.qualified_name.clone(), exception.clone(), replaced));
             }
         }
+    }
+    while let Some(raised) = queue.pop_front() {
+        if !visited.insert(raised.clone()) {
+            continue;
+        }
+        let (callee, exception, replaced) = raised;
+        for edge in index.effective_callers(&callee) {
+            let context = index.contexts.get(edge.context_id as usize);
+            if edge.kind == CallEdgeKind::HigherOrderCallback
+                || context.is_some_and(|ctx| call_site_catches(ctx, &exception))
+            {
+                continue;
+            }
+            let leaving = if replaced || edge.kind == CallEdgeKind::Decorator {
+                Leaving::Same
+            } else {
+                guards.leaving(&edge.caller, &exception, false)
+            };
+            if leaving != Leaving::Nothing {
+                let replaced = replaced || leaving == Leaving::Replaced;
+                queue.push_back((edge.caller, exception.clone(), replaced));
+            }
+        }
+        summaries.entry(callee).or_default().insert(exception);
     }
     summaries
 }
