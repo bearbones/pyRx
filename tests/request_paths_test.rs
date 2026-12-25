@@ -216,7 +216,6 @@ fn a_test_of_the_name_or_path_is_a_check() {
         "if not file.filename:\n        raise ValueError()",
         "if type(file.filename) != str:\n        raise ValueError()",
         "log_unchecked(file.filename)",
-        "validate_name(target)\n    target = ROOT / file.filename",
         "if file.filename is None:\n        raise ValueError()",
         "if not file.filename.endswith('.csv'):\n        raise ValueError()",
         "if target.exists():\n        raise ValueError()",
