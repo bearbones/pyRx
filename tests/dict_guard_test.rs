@@ -91,6 +91,8 @@ fn early_exits_and_branch_joins() {
     assert_guarded(
         "try:\n    if 'key' not in data:\n        return 0\nexcept TypeError:\n    raise\nreturn data['key']",
     );
+    assert_guarded("try:\n    pass\nfinally:\n    assert 'key' in data\nreturn data['key']");
+    assert_guarded("try:\n    pass\nfinally:\n    data = make()\nreturn data['key']");
     assert_required(
         "try:\n    if 'key' not in data:\n        raise ValueError\nexcept ValueError:\n    pass\nreturn data['key']",
     );
@@ -112,6 +114,17 @@ fn helpers_that_always_raise_end_the_path() {
         )),
         ["key"]
     );
+    assert_eq!(
+        required_keys(&source(
+            "def fail(message):\n    x = yield\n    raise ValueError"
+        )),
+        ["key"]
+    );
+    let handler = format!(
+        "def fail():\n    raise ValueError\n{}",
+        body("try:\n    return data['key']\nexcept KeyError:\n    fail()")
+    );
+    assert_eq!(required_keys(&handler), ["key"]);
 }
 
 #[test]
@@ -146,6 +159,10 @@ fn key_sets_and_get_lookups() {
     assert_guarded("if isinstance(data.get('key'), str):\n    return data['key']");
     assert_guarded("if len(data.get('key')):\n    return data['key']");
     assert_required("if str(data.get('key')):\n    return data['key']");
+    assert_guarded("if len(data.get('key')) != 2:\n    return 0\nreturn data['key']");
+    assert_required(
+        "if bool(data.get('key')) != bool(data.get('left')):\n    return 0\nreturn data['key']",
+    );
 }
 
 #[test]
@@ -193,6 +210,7 @@ fn rebinding_a_name_drops_its_facts() {
     assert_guarded("if 'key' not in data:\n    return 0\ndata = dict(data)\nreturn data['key']");
     assert_guarded("data = make()\nreturn data['key']");
     assert_required("data: dict\nreturn data['key']");
+    assert_required("data = data if data is not None else {}\nreturn data['key']");
     let replaced = format!(
         "def other(value):\n    return {{'x': 1}}\n{}",
         body("if 'key' not in data:\n    return 0\ndata = other(data)\nreturn data['key']")

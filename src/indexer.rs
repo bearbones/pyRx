@@ -2,6 +2,7 @@ use crate::dict_guards::{Branch, Fact, KeyFlow, Outcome, keeps_keys};
 use crate::model::*;
 use crate::syntax::parse_module;
 use crate::workspace::{SourceModule, WorkspaceConfig, resolve_relative_import};
+use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::{
     BoolOp, CmpOp, Comprehension, ExceptHandler, Expr, ModModule, Operator, Stmt, StmtClassDef,
     StmtFunctionDef, UnaryOp,
@@ -856,9 +857,17 @@ impl<'a> ModuleAstIndexer<'a> {
                     let catches = |h: &&HandlerScope| {
                         h.is_bare_except || h.caught_types.iter().any(|t| catches_key_error(t))
                     };
-                    scope.handlers.iter().find(catches).is_some_and(|h| {
-                        !h.rethrows && h.caught_types.iter().any(|t| is_key_error_type(t))
-                    })
+                    scope
+                        .handlers
+                        .iter()
+                        .position(|h| catches(&h))
+                        .is_some_and(|i| {
+                            let ExceptHandler::ExceptHandler(eh) = &try_stmt.handlers[i];
+                            let h = &scope.handlers[i];
+                            !h.rethrows
+                                && !self.suite_raises(&eh.body)
+                                && h.caught_types.iter().any(|t| is_key_error_type(t))
+                        })
                 });
                 let branch = self.current_scope().key_flow.enter();
                 self.visit_handled_suite(&try_stmt.body, handles_key_error);
@@ -878,12 +887,12 @@ impl<'a> ModuleAstIndexer<'a> {
                     outcomes.push(self.visit_branch(&eh.body, []));
                 }
                 // `finally` also runs when no branch completed, so it relies on none of them.
-                let branch = self.current_scope().key_flow.enter();
-                for s in &try_stmt.finalbody {
-                    self.visit_stmt(s);
-                }
-                self.current_scope_mut().key_flow.leave(branch);
+                let entry = self.current_scope().key_flow.enter();
+                let finished = self.visit_branch(&try_stmt.finalbody, []);
                 self.join_branches(outcomes);
+                if let Some(finished) = finished {
+                    self.current_scope_mut().key_flow.follow(&entry, finished);
+                }
             }
             Stmt::Raise(raise_stmt) => {
                 let (line, col) = self.line_col(raise_stmt.range.start());
@@ -2737,6 +2746,14 @@ impl<'a> ModuleAstIndexer<'a> {
         })
     }
 
+    /// Whether `body` calls a function that always raises.
+    fn suite_raises(&self, body: &[Stmt]) -> bool {
+        body.iter().any(|stmt| {
+            matches!(stmt, Stmt::Expr(e) if matches!(&*e.value, Expr::Call(call)
+                if self.raising_functions.contains(&self.resolve_expr_callee(&call.func))))
+        })
+    }
+
     fn never_returns(&self, call: &ruff_python_ast::ExprCall) -> bool {
         let callee = self.resolve_expr_callee(&call.func);
         matches!(
@@ -2768,11 +2785,15 @@ fn always_raises(func: &StmtFunctionDef) -> bool {
         };
         matches!(name, "NoReturn" | "Never")
     });
+    // A function that yields returns a generator instead of running its body.
+    let runs =
+        |value: &Expr| !any_over_expr(value, |e| e.is_yield_expr() || e.is_yield_from_expr());
     let straight_line = func.body.split_last().is_some_and(|(last, rest)| {
         matches!(last, Stmt::Raise(_))
             && rest.iter().all(|s| match s {
-                Stmt::Assign(_) | Stmt::AnnAssign(_) => true,
-                Stmt::Expr(e) => !matches!(&*e.value, Expr::Yield(_) | Expr::YieldFrom(_)),
+                Stmt::Assign(a) => runs(&a.value),
+                Stmt::AnnAssign(a) => a.value.as_deref().is_none_or(runs),
+                Stmt::Expr(e) => runs(&e.value),
                 _ => false,
             })
     });

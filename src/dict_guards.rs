@@ -119,12 +119,12 @@ fn condition(test: &Expr, outcome: bool, versions: &Versions) -> Fact {
                 return fact;
             }
             if outcome {
-                Fact::all(value_reads(test, versions).into_iter().map(present))
+                Fact::all(value_reads(test, true, versions).into_iter().map(present))
             } else {
                 Fact::Free
             }
         }
-        _ if outcome => Fact::all(value_reads(test, versions).into_iter().map(present)),
+        _ if outcome => Fact::all(value_reads(test, true, versions).into_iter().map(present)),
         _ => Fact::Free,
     }
 }
@@ -232,6 +232,17 @@ impl KeyFlow {
         }
     }
 
+    /// Continues with what `outcome` established, whichever branch was just joined. `outcome`
+    /// must have started from `entry`.
+    pub(crate) fn follow(&mut self, entry: &Branch, outcome: Outcome) {
+        self.facts.extend(outcome.facts);
+        for (name, version) in &outcome.versions {
+            if entry.versions.get(name) != Some(version) {
+                self.rebind(name);
+            }
+        }
+    }
+
     pub(crate) fn rebind(&mut self, name: &str) {
         self.last_version += 1;
         self.versions.insert(name.to_string(), self.last_version);
@@ -268,7 +279,8 @@ pub(crate) fn keeps_keys(value: &Expr, var: &str) -> bool {
         Expr::BinOp(b) => {
             b.op == Operator::BitOr && (keeps_keys(&b.left, var) || keeps_keys(&b.right, var))
         }
-        Expr::If(i) => keeps_keys(&i.body, var) && keeps_keys(&i.orelse, var),
+        // `d if d is not None else {}` is still `d` for every caller that passes a dict.
+        Expr::If(i) => keeps_keys(&i.body, var) || keeps_keys(&i.orelse, var),
         Expr::Dict(d) => d
             .items
             .iter()
@@ -436,9 +448,10 @@ fn comparison(left: &Expr, op: CmpOp, right: &Expr, outcome: bool, versions: &Ve
             CmpOp::NotIn => !outcome && !may_contain_none(other),
             _ => true,
         };
-        let direct = get_call(side, versions).is_some();
-        if !direct || excludes_none {
-            known.extend(value_reads(side, versions));
+        if get_call(side, versions).is_none() {
+            known.extend(value_reads(side, false, versions));
+        } else if excludes_none {
+            known.extend(value_reads(side, true, versions));
         }
     }
     Fact::all(known.into_iter().map(present))
@@ -567,28 +580,26 @@ fn get_call(expr: &Expr, versions: &Versions) -> Option<Atom> {
     }
 }
 
-/// `d.get("k")` calls whose value `expr` uses directly, as in `len(d.get("k"))`.
-fn value_reads(expr: &Expr, versions: &Versions) -> Vec<Atom> {
+/// `d.get("k")` calls whose value `expr` uses directly, as in `len(d.get("k"))`. Evaluating
+/// `expr` fails when such a value is `None`, or, with `truthy`, gives a false result.
+fn value_reads(expr: &Expr, truthy: bool, versions: &Versions) -> Vec<Atom> {
     if let Some(found) = get_call(expr, versions) {
         return vec![found];
     }
     match expr {
-        Expr::Attribute(a) => value_reads(&a.value, versions),
-        Expr::Subscript(s) => value_reads(&s.value, versions),
+        Expr::Attribute(a) => value_reads(&a.value, truthy, versions),
+        Expr::Subscript(s) => value_reads(&s.value, truthy, versions),
         Expr::Call(c) => {
-            let mut out = value_reads(&c.func, versions);
-            // `str(None)` is truthy; these are false for `None` or reject it.
-            let needs_value = matches!(&*c.func, Expr::Name(f) if matches!(
-                f.id.as_str(),
-                "len" | "int" | "float" | "bool" | "isinstance" | "callable" | "any" | "all"
-                    | "sum" | "min" | "max" | "set" | "list" | "tuple" | "dict" | "sorted"
-            ));
-            if needs_value {
-                if let Some(arg) = c.arguments.args.first() {
-                    out.extend(value_reads(arg, versions));
-                }
-            }
-            out
+            let argument = match &*c.func {
+                Expr::Name(f) => match f.id.as_str() {
+                    "len" | "int" | "float" | "any" | "all" | "sum" | "min" | "max" | "set"
+                    | "list" | "tuple" | "dict" | "sorted" => c.arguments.args.first(),
+                    "bool" | "isinstance" | "callable" if truthy => c.arguments.args.first(),
+                    _ => None,
+                },
+                _ => None,
+            };
+            value_reads(argument.unwrap_or(&c.func), truthy, versions)
         }
         _ => Vec::new(),
     }
