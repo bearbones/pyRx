@@ -2,14 +2,14 @@
 use super::evidence::EvidenceStep;
 use super::source::{self, Module, suites};
 use super::syntax::{
-    Class, Function, Program, Scope, ancestors, argument, expressions, for_each_stmt, keyword,
-    string_literal, subexpressions,
+    Class, Program, Scope, argument, calls, expressions, for_each_stmt, keyword, string_literal,
+    subexpressions,
 };
 use super::{CheckSeverity, Finding};
 use crate::graph::ProgramIndex;
 use crate::model::EdgeConfidence;
 use ruff_python_ast::{CmpOp, Expr, ExprCall, Stmt};
-use ruff_text_size::Ranged;
+use ruff_text_size::{Ranged, TextRange};
 use std::collections::{BTreeMap, BTreeSet};
 
 const CHECK: &str = "signing-key-fallback";
@@ -58,13 +58,10 @@ pub(super) fn check(
     (findings, sources.unavailable)
 }
 
-/// Steps from a default to the API that signs with it.
-type Path = Vec<EvidenceStep>;
-
 fn findings<'a>(program: &'a Program<'a>, severity: CheckSeverity) -> Vec<Finding> {
     let rejected = Rejected::new(program);
     // Uses by the position of the default. Each use is a path from the default to an API.
-    let mut found: BTreeMap<(String, u32, u32), (Fallback, Vec<Path>)> = BTreeMap::new();
+    let mut found: BTreeMap<(String, u32, u32), Report> = BTreeMap::new();
     for scope in program.scopes().filter(|s| !is_development(&s.module.file)) {
         for key in signing_keys(program, scope) {
             for fallback in fallbacks(program, key.value) {
@@ -73,53 +70,93 @@ fn findings<'a>(program: &'a Program<'a>, severity: CheckSeverity) -> Vec<Findin
                     continue;
                 }
                 let (line, column) = fallback.scope.module.position(fallback.at);
-                let steps = fallback.steps.iter().filter(|step| step.0 != fallback.at);
-                let steps = steps.map(|value| step(*value, "the default"));
-                let path = steps.chain([step(key.given, &key.api)]).collect();
-                let (_, uses) = found
-                    .entry((file.clone(), line, column))
-                    .or_insert_with(|| (fallback, Vec::new()));
-                uses.push(path);
+                let position = (file.clone(), line, column);
+                let given = step(key.given, &key.api);
+                let use_position = (given.file.clone(), given.line, given.column);
+                let steps = fallback
+                    .steps
+                    .iter()
+                    .map(|value| step(*value, "the default"));
+                let steps = steps.filter(|step| {
+                    let step = (step.file.clone(), step.line, step.column);
+                    step != use_position && step != position
+                });
+                let path = steps.chain([given.clone()]).collect();
+                let report = found.entry(position).or_insert_with(|| Report {
+                    owner: fallback.scope.name(),
+                    variables: BTreeSet::new(),
+                    uses: BTreeMap::new(),
+                });
+                report.variables.insert(fallback.variable);
+                report.uses.entry(use_position).or_insert(path);
             }
         }
     }
     found
         .into_iter()
-        .map(|((file, line, column), (fallback, mut uses))| {
-            uses.sort_by_key(|path| {
-                let last = path.last().unwrap();
-                (last.file.clone(), last.line, last.column)
-            });
-            let owner = fallback.scope.name();
-            let first = uses[0].last().unwrap();
-            let others = match uses.len() - 1 {
-                0 => String::new(),
-                1 => " and 1 other place".to_string(),
-                n => format!(" and {n} other places"),
-            };
-            let mut finding = Finding::new(
-                CHECK,
-                "signing_key_fallback",
-                severity,
-                &file,
-                line,
-                column,
-                &owner,
-                vec![owner.clone(), fallback.variable.clone()],
-                format!(
-                    "When '{}' is unset, its string default from the source code becomes the key for {} ({}:{}){others}; anyone who can read the source can forge signatures",
-                    fallback.variable, first.callee, first.file, first.line,
-                ),
-                None,
-            );
-            let mut seen = BTreeSet::new();
-            let steps = uses.into_iter().flatten();
-            finding.evidence = steps
-                .filter(|step| seen.insert((step.file.clone(), step.line, step.column)))
-                .collect();
-            finding
-        })
+        .map(|(position, report)| report.finding(position, severity))
         .collect()
+}
+
+/// A default that becomes a key.
+struct Report {
+    /// Scope that contains the default.
+    owner: String,
+    /// Variables that must all be unset for the default to count.
+    variables: BTreeSet<String>,
+    /// Steps from the default to each place that signs with it, by that place.
+    uses: BTreeMap<(String, u32, u32), Vec<EvidenceStep>>,
+}
+
+impl Report {
+    fn finding(self, (file, line, column): (String, u32, u32), severity: CheckSeverity) -> Finding {
+        let Self {
+            owner,
+            variables,
+            uses,
+        } = self;
+        let first = uses.values().next().unwrap().last().unwrap();
+        let others = match uses.len() - 1 {
+            0 => String::new(),
+            1 => " and 1 other place".to_string(),
+            n => format!(" and {n} other places"),
+        };
+        let names = Vec::from_iter(variables.iter().map(|name| format!("'{name}'")));
+        let names = names.join(" and ");
+        let (verb, whose) = match variables.len() {
+            1 => ("is", "its"),
+            _ => ("are", "their"),
+        };
+        let target = Vec::from_iter(variables).join(",");
+        let mut finding = Finding::new(
+            CHECK,
+            "signing_key_fallback",
+            severity,
+            &file,
+            line,
+            column,
+            &owner,
+            vec![owner.clone(), target],
+            format!(
+                "When {names} {verb} unset, {whose} string default from the source code becomes the key for {} ({}:{}){others}; anyone who can read the source can forge signatures",
+                first.callee, first.file, first.line,
+            ),
+            None,
+        );
+        let mut seen = BTreeSet::new();
+        let steps = uses.into_values().flatten();
+        finding.evidence = steps
+            .filter(|step| {
+                seen.insert((
+                    step.file.clone(),
+                    step.line,
+                    step.column,
+                    step.callee.clone(),
+                ))
+            })
+            .collect();
+        finding
+    }
 }
 
 fn step((expr, scope): Value, callee: &str) -> EvidenceStep {
@@ -167,6 +204,7 @@ fn is_development(file: &str) -> bool {
 fn signing_keys<'a>(program: &'a Program<'a>, scope: Scope<'a>) -> Vec<Key<'a>> {
     let mut keys = Vec::new();
     let mut bodies = vec![(scope.body(), None)];
+    let mut settings: BTreeMap<&str, (&str, Vec<&Expr>)> = BTreeMap::new();
     for_each_stmt(scope.body(), &mut |stmt| {
         if let Stmt::ClassDef(def) = stmt {
             keys.extend(class_keys(program, scope, def));
@@ -181,10 +219,17 @@ fn signing_keys<'a>(program: &'a Program<'a>, scope: Scope<'a>) -> Vec<Key<'a>> 
             _ => return,
         };
         for target in targets {
-            let name = framework_key(program, scope, target);
-            keys.extend(name.map(|name| Key::new(value, scope, name)));
+            if let Some(name) = framework_key(program, scope, target) {
+                let target = scope.module.text_of(target);
+                let (_, values) = settings.entry(target).or_insert((name, Vec::new()));
+                values.push(value);
+            }
         }
     });
+    for (name, values) in settings.into_values() {
+        let values = reaching(&values, scope, None).into_iter();
+        keys.extend(values.map(|value| Key::new(value, scope, name)));
+    }
     for (body, class) in bodies {
         for expr in expressions(body) {
             let Expr::Call(call) = expr else { continue };
@@ -253,8 +298,8 @@ fn verifies_with_secret(call: &ExprCall) -> bool {
                 .all(|name| string_literal(name).is_some_and(|name| !name.starts_with("HS")))
     });
     let is_false = |expr: &Expr| matches!(expr, Expr::BooleanLiteral(value) if !value.value);
-    let unverified = keyword(call, "verify").is_some_and(is_false)
-        || matches!(keyword(call, "options"), Some(Expr::Dict(options))
+    let unverified = argument(call, 3, "verify").is_some_and(is_false)
+        || matches!(argument(call, 3, "options"), Some(Expr::Dict(options))
         if options.items.iter().any(|item| {
             item.key.as_ref().and_then(string_literal) == Some("verify_signature")
                 && is_false(&item.value)
@@ -264,17 +309,15 @@ fn verifies_with_secret(call: &ExprCall) -> bool {
 
 /// The library class that `callee` constructs, directly or through project subclasses.
 fn constructor(program: &Program, callee: &str) -> Option<String> {
-    ancestors(program.index, callee)
-        .into_iter()
-        .find_map(|class| {
-            let (package, name) = class.rsplit_once('.')?;
-            let root = package.split('.').next()?;
-            matches!(
-                root,
-                "itsdangerous" | "fastapi_users" | "starlette" | "fastapi"
-            )
-            .then(|| name.to_string())
-        })
+    program.ancestors(callee).into_iter().find_map(|class| {
+        let (package, name) = class.rsplit_once('.')?;
+        let root = package.split('.').next()?;
+        matches!(
+            root,
+            "itsdangerous" | "fastapi_users" | "starlette" | "fastapi"
+        )
+        .then(|| name.to_string())
+    })
 }
 
 fn is_flask_config(program: &Program, scope: Scope, expr: &Expr) -> bool {
@@ -296,56 +339,57 @@ fn named_values<'a>(program: &'a Program<'a>, scope: Scope<'a>, expr: &Expr) -> 
         _ => None,
     };
     if let Some((values, at)) = local {
-        let values = reaching(scope, expr, values, at);
+        let is_same_scope = scope.function.map(|f| &f.qname) == at.function.map(|f| &f.qname);
+        let values = reaching(values, at, is_same_scope.then(|| expr.range()));
         return values.into_iter().map(|value| (value, at)).collect();
     }
     let name = program.resolve(scope, expr);
     let constants = name.and_then(|name| program.constant(&name));
-    let constants = constants.unwrap_or_default();
-    let Some((_, module)) = constants.first() else {
-        return Vec::new();
-    };
-    let at = Scope {
-        module,
-        function: None,
-    };
-    let values = Vec::from_iter(constants.iter().map(|(value, _)| *value));
-    let values = reaching(scope, expr, &values, at);
-    values.into_iter().map(|value| (value, at)).collect()
+    // Files of two source roots may define the same module.
+    let mut by_file: BTreeMap<&str, (Scope, Vec<&Expr>)> = BTreeMap::new();
+    for constant in constants.unwrap_or_default() {
+        let (value, at) = at_module(constant);
+        let (_, values) = by_file.entry(&at.module.file).or_insert((at, Vec::new()));
+        values.push(value);
+    }
+    let mut found = Vec::new();
+    for (at, values) in by_file.into_values() {
+        let is_same_scope = scope.function.is_none() && scope.module.file == at.module.file;
+        let values = reaching(&values, at, is_same_scope.then(|| expr.range()));
+        found.extend(values.into_iter().map(|value| (value, at)));
+    }
+    found
 }
 
-/// Leave out assignments that are always overwritten, and those made after `read` in
-/// the same scope.
-fn reaching<'a>(
-    scope: Scope<'a>,
-    read: &Expr,
-    values: &[&'a Expr],
-    assigned_in: Scope<'a>,
-) -> Vec<&'a Expr> {
-    let is_same_scope = scope.module.name == assigned_in.module.name
-        && scope.function.map(|f| &f.qname) == assigned_in.function.map(|f| &f.qname);
-    let mut always = Vec::new();
-    let mut looped = Vec::new();
-    for stmt in assigned_in.body() {
+/// The values that a name assigned in `scope` may have at `read`, or at the end of the
+/// scope. Assignments that a later one always overwrites are left out.
+fn reaching<'a>(values: &[&'a Expr], scope: Scope<'a>, read: Option<TextRange>) -> Vec<&'a Expr> {
+    let mut always = BTreeSet::new();
+    let mut is_repeated = false;
+    for stmt in scope.body() {
         match stmt {
-            Stmt::Assign(assign) => always.push(assign.value.start()),
-            Stmt::AnnAssign(assign) => always.extend(assign.value.as_deref().map(Ranged::start)),
-            Stmt::For(_) | Stmt::While(_) => looped.push(stmt.range()),
+            Stmt::Assign(assign) => {
+                always.insert(assign.value.start());
+            }
+            Stmt::AnnAssign(assign) => {
+                always.extend(assign.value.as_deref().map(Ranged::start));
+            }
+            Stmt::For(_) | Stmt::While(_) => {
+                is_repeated |= read.is_some_and(|read| stmt.range().contains_range(read));
+            }
             _ => {}
         }
     }
     // Functions assign to `global` names at any time.
     let is_in_order = |value: &Expr| {
-        let body = assigned_in.body();
-        body.iter().any(|stmt| {
+        scope.body().iter().any(|stmt| {
             !matches!(stmt, Stmt::FunctionDef(_)) && stmt.range().contains_range(value.range())
         })
     };
     let mut kept: Vec<&Expr> = Vec::new();
     for value in values {
         if is_in_order(value) {
-            let again = looped.iter().any(|body| body.contains_range(read.range()));
-            if is_same_scope && value.start() > read.start() && !again {
+            if read.is_some_and(|read| value.end() > read.start()) && !is_repeated {
                 continue;
             }
             if always.contains(&value.start()) {
@@ -400,7 +444,7 @@ fn config_object_key<'a>(
     if let Some(last) = assigned.and_then(<[_]>::last) {
         return Some(key(at_module(last)));
     }
-    ancestors(program.index, &name).iter().find_map(|class| {
+    program.ancestors(&name).iter().find_map(|class| {
         let Class { def, module } = program.classes.get(class)?;
         let value = class_attribute(def, "SECRET_KEY")?;
         Some(key(at_module(&(value, module))))
@@ -443,7 +487,8 @@ fn class_keys<'a>(
         Some(function) => format!("{}.{}", function.qname, def.name),
         None => format!("{}.{}", scope.module.name, def.name),
     };
-    if !ancestors(program.index, &class)
+    if !program
+        .ancestors(&class)
         .iter()
         .any(|base| base.starts_with("fastapi_users.") && base.ends_with(".BaseUserManager"))
     {
@@ -570,16 +615,6 @@ fn sources<'a>(program: &'a Program<'a>, scope: Scope<'a>, expr: &'a Expr) -> Or
     let values = match expr {
         Expr::If(cond) => vec![(&*cond.body, scope), (&*cond.orelse, scope)],
         Expr::Call(call) => return called(program, scope, expr, call),
-        Expr::Subscript(item) => {
-            let is_environ = program.resolve(scope, &item.value).as_deref() == Some("os.environ");
-            if let (true, Some(name)) = (is_environ, string_literal(&item.slice)) {
-                return Origin::Variable {
-                    name: name.to_string(),
-                    default: None,
-                };
-            }
-            Vec::new()
-        }
         Expr::Name(_) => named_values(program, scope, expr),
         Expr::Attribute(attr) => {
             let values = named_values(program, scope, expr);
@@ -618,8 +653,8 @@ fn called<'a>(
         }
     }
     if let Some(function) = program.callee(scope, call) {
-        let returned = returned_values(function);
-        return Origin::Values(returned);
+        let returned = program.returned(function).into_iter().flatten();
+        return Origin::Values(returned.map(|value| (value, function.scope())).collect());
     }
     let Some(callee) = program.resolve(scope, &call.func) else {
         return Origin::Values(Vec::new());
@@ -640,16 +675,6 @@ fn called<'a>(
         return Origin::Values(wrapped.map(|value| (value, scope)).into_iter().collect());
     }
     Origin::Values(Vec::new())
-}
-
-fn returned_values<'a>(function: &'a Function<'a>) -> Vec<Value<'a>> {
-    let mut returned = Vec::new();
-    for_each_stmt(&function.def.body, &mut |stmt| {
-        if let Stmt::Return(ret) = stmt {
-            returned.extend(ret.value.as_deref().map(|value| (value, function.scope())));
-        }
-    });
-    returned
 }
 
 /// Variable name and default of a call that reads one environment variable.
@@ -746,7 +771,7 @@ fn instance<'a>(
 /// Values of an instance or class attribute, or the variable of a pydantic settings
 /// field.
 fn attribute<'a>(program: &'a Program<'a>, class: &str, name: &str) -> Origin<'a> {
-    let ancestors = ancestors(program.index, class);
+    let ancestors = program.ancestors(class);
     let is_settings = ancestors
         .iter()
         .any(|base| base.starts_with("pydantic") && base.ends_with(".BaseSettings"));
@@ -758,6 +783,41 @@ fn attribute<'a>(program: &'a Program<'a>, class: &str, name: &str) -> Origin<'a
             module,
             function: None,
         };
+        // An instance attribute hides that of the class.
+        let mut stored = Vec::new();
+        for stmt in &def.body {
+            let Stmt::FunctionDef(method) = stmt else {
+                continue;
+            };
+            let Some(function) = program
+                .functions
+                .get(&format!("{ancestor}.{}", method.name))
+            else {
+                continue;
+            };
+            let mut values = Vec::new();
+            for_each_stmt(&method.body, &mut |stmt| {
+                let is_attribute = |target: &Expr| {
+                    matches!(target, Expr::Attribute(attr) if attr.attr.as_str() == name
+                        && matches!(&*attr.value, Expr::Name(base) if base.id.as_str() == "self"))
+                };
+                let value = match stmt {
+                    Stmt::Assign(assign) if assign.targets.iter().any(is_attribute) => {
+                        Some(&*assign.value)
+                    }
+                    Stmt::AnnAssign(assign) if is_attribute(&assign.target) => {
+                        assign.value.as_deref()
+                    }
+                    _ => None,
+                };
+                values.extend(value);
+            });
+            let values = reaching(&values, function.scope(), None).into_iter();
+            stored.extend(values.map(|value| (value, function.scope())));
+        }
+        if !stored.is_empty() {
+            return Origin::Values(stored);
+        }
         if let Some(value) = class_attribute(def, name) {
             let default = match value {
                 Expr::Call(field)
@@ -776,37 +836,6 @@ fn attribute<'a>(program: &'a Program<'a>, class: &str, name: &str) -> Origin<'a
                 };
             }
             return Origin::Values(default.map(|value| (value, at)).into_iter().collect());
-        }
-        let mut stored = Vec::new();
-        for stmt in &def.body {
-            let Stmt::FunctionDef(method) = stmt else {
-                continue;
-            };
-            let Some(function) = program
-                .functions
-                .get(&format!("{ancestor}.{}", method.name))
-            else {
-                continue;
-            };
-            for_each_stmt(&method.body, &mut |stmt| {
-                let is_attribute = |target: &Expr| {
-                    matches!(target, Expr::Attribute(attr) if attr.attr.as_str() == name
-                        && matches!(&*attr.value, Expr::Name(base) if base.id.as_str() == "self"))
-                };
-                let value = match stmt {
-                    Stmt::Assign(assign) if assign.targets.iter().any(is_attribute) => {
-                        Some(&*assign.value)
-                    }
-                    Stmt::AnnAssign(assign) if is_attribute(&assign.target) => {
-                        assign.value.as_deref()
-                    }
-                    _ => None,
-                };
-                stored.extend(value.map(|value| (value, function.scope())));
-            });
-        }
-        if !stored.is_empty() {
-            return Origin::Values(stored);
         }
     }
     Origin::Values(Vec::new())
@@ -847,12 +876,25 @@ fn settings_variable(program: &Program, classes: &[String], field: &str, value: 
 /// Defaults that the program refuses or replaces, as in
 /// `if SECRET == "changeme": raise ...`: each literal with the name compared to it.
 struct Rejected<'a> {
-    comparisons: BTreeSet<(&'a str, Option<String>)>,
+    comparisons: BTreeSet<(&'a str, String)>,
 }
 
 impl<'a> Rejected<'a> {
     fn new(program: &'a Program<'a>) -> Self {
         let mut comparisons = BTreeSet::new();
+        // Names passed to each parameter.
+        let mut arguments: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
+        for scope in program.scopes() {
+            for call in calls(scope) {
+                let Some((callee, bound)) = program.run_by(scope, call) else {
+                    continue;
+                };
+                for (param, value) in bound {
+                    let names = arguments.entry((&callee.qname, param)).or_default();
+                    names.extend(last_name(value));
+                }
+            }
+        }
         for scope in program.scopes() {
             for_each_stmt(scope.body(), &mut |stmt| {
                 let Stmt::If(branch) = stmt else { return };
@@ -860,35 +902,24 @@ impl<'a> Rejected<'a> {
                     let Expr::Compare(compare) = expr else {
                         continue;
                     };
-                    let [op] = &*compare.ops else { continue };
-                    let holds_default = match op {
-                        CmpOp::Eq | CmpOp::In => true,
-                        CmpOp::NotEq | CmpOp::NotIn => false,
-                        _ => continue,
-                    };
-                    let taken = suites(stmt);
-                    let taken = if holds_default {
-                        taken.first()
-                    } else {
-                        taken.get(1)
-                    };
                     let [left, right] = &*compare.operands else {
                         continue;
                     };
-
                     for (key, other) in [(left, right), (right, left)] {
                         let Some(name) = last_name(key) else { continue };
-                        if !taken.is_some_and(|suite| refuses(program, scope, suite, name)) {
-                            continue;
-                        }
-                        // A parameter may stand for any key.
-                        let is_param = scope.function.is_some_and(|function| {
-                            let mut params = function.def.parameters.iter();
-                            key.is_name_expr() && params.any(|param| param.name().as_str() == name)
-                        });
-                        let name = (!is_param).then(|| name.to_ascii_lowercase());
                         for literal in literals(program, scope, other) {
-                            comparisons.insert((literal, name.clone()));
+                            let holds = |expr: &Expr| holds(program, scope, expr, name, literal);
+                            let suites = suites(stmt);
+                            let taken = match holds(&branch.test) {
+                                Some(true) => suites.first(),
+                                Some(false) => suites.get(1),
+                                None => None,
+                            };
+                            if taken.is_some_and(|suite| refuses(program, scope, suite, name)) {
+                                let names = known_as(program, scope, key, name, &arguments);
+                                let names = names.into_iter().map(|name| (literal, name));
+                                comparisons.extend(names);
+                            }
                         }
                     }
                 }
@@ -900,17 +931,93 @@ impl<'a> Rejected<'a> {
     /// Whether a comparison of the variable, or of a name on the way from the default to
     /// the signing API, refuses the default.
     fn refuses(&self, fallback: &Fallback) -> bool {
-        let mut names = vec![None, Some(fallback.variable.to_ascii_lowercase())];
+        let mut names = vec![fallback.variable.to_ascii_lowercase()];
         for (expr, scope) in &fallback.steps {
-            names.extend(last_name(expr).map(|name| Some(name.to_ascii_lowercase())));
+            names.extend(last_name(expr).map(str::to_ascii_lowercase));
             // The name that the default is assigned to.
             let assigned = super::syntax::assignments(scope.body());
             let targets = assigned.iter().filter(|(_, value)| value == expr);
-            names.extend(targets.map(|(name, _)| Some(name.to_ascii_lowercase())));
+            names.extend(targets.map(|(name, _)| name.to_ascii_lowercase()));
         }
         names
             .into_iter()
             .any(|name| self.comparisons.contains(&(fallback.literal, name)))
+    }
+}
+
+/// Names of the keys that `expr`, which ends in `name`, may stand for: the arguments of
+/// a parameter, or the field that a pydantic validator checks.
+fn known_as(
+    program: &Program,
+    scope: Scope,
+    expr: &Expr,
+    name: &str,
+    arguments: &BTreeMap<(&str, &str), BTreeSet<&str>>,
+) -> Vec<String> {
+    let function = scope.function.filter(|function| {
+        let mut params = function.def.parameters.iter();
+        expr.is_name_expr() && params.any(|param| param.name().as_str() == name)
+    });
+    let Some(function) = function else {
+        return vec![name.to_ascii_lowercase()];
+    };
+    let mut names = BTreeSet::new();
+    for decorator in &function.def.decorator_list {
+        if let Expr::Call(call) = &decorator.expression {
+            let decorated = program.resolve(function.enclosing(program), &call.func);
+            if decorated.is_some_and(|name| name.ends_with("validator")) {
+                names.extend(call.arguments.args.iter().filter_map(string_literal));
+            }
+        }
+    }
+    names.extend(
+        arguments
+            .get(&(function.qname.as_str(), name))
+            .into_iter()
+            .flatten(),
+    );
+    names.into_iter().map(str::to_ascii_lowercase).collect()
+}
+
+/// Value of a condition when the key `name` has the value `literal`. Other parts of an
+/// `and` count as true: many programs refuse a default only in production.
+fn holds(program: &Program, scope: Scope, test: &Expr, name: &str, literal: &str) -> Option<bool> {
+    let evaluate = |expr| holds(program, scope, expr, name, literal);
+    match test {
+        Expr::BoolOp(op) => {
+            let values = Vec::from_iter(op.values.iter().map(evaluate));
+            let decides = op.op.is_or();
+            let is_known = values.iter().any(Option::is_some);
+            if values.contains(&Some(decides)) {
+                Some(decides)
+            } else if is_known && (op.op.is_and() || !values.contains(&None)) {
+                Some(!decides)
+            } else {
+                None
+            }
+        }
+        Expr::UnaryOp(op) if op.op.is_not() => evaluate(&op.operand).map(|value| !value),
+        Expr::Compare(compare) => {
+            let ([op], [left, right]) = (&*compare.ops, &*compare.operands) else {
+                return None;
+            };
+            let expected = match op {
+                CmpOp::Eq | CmpOp::In => true,
+                CmpOp::NotEq | CmpOp::NotIn => false,
+                _ => return None,
+            };
+            let other = match (
+                last_name(left) == Some(name),
+                last_name(right) == Some(name),
+            ) {
+                (true, _) => right,
+                (_, true) => left,
+                _ => return None,
+            };
+            let is_equal = literals(program, scope, other).contains(&literal);
+            Some(is_equal == expected)
+        }
+        _ => (last_name(test) == Some(name)).then_some(true),
     }
 }
 

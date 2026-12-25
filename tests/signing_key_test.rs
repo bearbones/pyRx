@@ -279,11 +279,18 @@ fn a_comparison_only_excuses_the_key_that_it_refuses() {
         "if MODE == 'super_secret':\n    raise RuntimeError()\n",
         "if SECRET == 'super_secret':\n    MODE = 'unsafe'\n",
         "if SECRET != 'super_secret':\n    raise RuntimeError()\n",
+        "if not (SECRET == 'super_secret'):\n    raise RuntimeError()\n",
+        "def check(value):\n    if value == 'super_secret':\n        raise RuntimeError()\ncheck(MODE)\n",
     ] {
         assert_eq!(count(&format!("{JWT}{unrelated}")), 1, "{unrelated}");
     }
-    let refused = "if SECRET != 'super_secret':\n    pass\nelse:\n    raise RuntimeError()\n";
-    assert_eq!(count(&format!("{JWT}{refused}")), 0);
+    for refused in [
+        "if SECRET != 'super_secret':\n    pass\nelse:\n    raise RuntimeError()\n",
+        "if MODE == 'production' and SECRET == 'super_secret':\n    raise RuntimeError()\n",
+        "def check(value):\n    if value == 'super_secret':\n        raise RuntimeError()\ncheck(SECRET)\n",
+    ] {
+        assert_eq!(count(&format!("{JWT}{refused}")), 0, "{refused}");
+    }
 }
 
 #[test]
@@ -308,6 +315,8 @@ fn only_values_that_reach_the_key_count() {
         ("'fixed' or os.getenv('K', 'text')", 0),
         ("os.getenv('K') or load() or 'text'", 1),
         ("os.getenv(key='K', default='text')", 1),
+        ("os.getenv('K')\nSECRET = SECRET or 'text'", 1),
+        ("os.environ['K'] or 'text'", 0),
     ] {
         let source = JWT.replace("os.getenv('JWT_SECRET', 'super_secret')", key);
         assert_eq!(count(&source), expected, "{key}");
@@ -339,6 +348,7 @@ class Tokens:
     let found = findings(&[("app.py", source)]);
     let lines = Vec::from_iter(found[0].evidence.iter().map(|step| step.line));
     assert_eq!((found[0].line, lines), (4, vec![7, 9]));
+    assert_eq!(found[0].evidence[1].callee, "jwt.encode()");
 
     let settings = "import os\nSECRET_KEY = os.getenv('K', 'text')\n";
     let app = "
@@ -364,6 +374,7 @@ fn verification_without_a_shared_secret_is_not_reported() {
     assert_eq!(decode("algorithms=ALGORITHMS"), 1);
     assert_eq!(decode("algorithms=['RS256', 'ES256']"), 0);
     assert_eq!(decode("options={'verify_signature': False}"), 0);
+    assert_eq!(decode("['HS256'], {'verify_signature': False}"), 0);
 }
 
 #[test]
@@ -435,4 +446,68 @@ INSTALLED_APPS = []
 SECRET_KEY: str = os.getenv('K', 'text')
 ";
     assert_eq!(findings(&[("settings.py", django)]).len(), 1);
+}
+
+#[test]
+fn variables_that_share_a_default_are_reported_together() {
+    let source = JWT.replace(
+        "os.getenv('JWT_SECRET', 'super_secret')",
+        "os.getenv('A') or os.getenv('B') or 'text'",
+    );
+    let found = findings(&[("app.py", &source)]);
+    assert_eq!(found.len(), 1, "{found:?}");
+    let message = &found[0].message;
+    assert!(message.contains("When 'A' and 'B' are unset"), "{message}");
+    assert!(!message.contains("other place"), "{message}");
+}
+
+#[test]
+fn attributes_and_settings_that_are_replaced_are_not_reported() {
+    let class = |init: &str| {
+        count(&format!(
+            "
+import os
+import jwt
+class Tokens:
+    secret = None
+    def __init__(self):
+        self.secret = os.getenv('K', 'text')
+        {init}
+    def issue(self, user):
+        return jwt.encode({{'sub': user}}, self.secret)
+"
+        ))
+    };
+    assert_eq!(class("pass"), 1);
+    assert_eq!(class("self.secret = os.environ['REAL_KEY']"), 0);
+    let django = "
+import os
+INSTALLED_APPS = []
+SECRET_KEY = os.getenv('K', 'text')
+SECRET_KEY = os.environ['REAL_KEY']
+";
+    assert_eq!(findings(&[("settings.py", django)]).len(), 0);
+}
+
+#[test]
+fn modules_with_the_same_name_keep_their_own_positions() {
+    let short = "KEY = None #é\n";
+    let long = "import os\n# A longer file than the other one.\nKEY = os.getenv('K', 'text')\n";
+    let app = "
+import jwt
+import settings
+def issue(user):
+    return jwt.encode({'sub': user}, settings.KEY)
+";
+    let files = [
+        ("settings.py", short),
+        ("src/settings.py", long),
+        ("app.py", app),
+    ];
+    let found = findings(&files);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(
+        (found[0].file.as_str(), found[0].line),
+        ("src/settings.py", 3)
+    );
 }

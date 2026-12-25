@@ -39,7 +39,7 @@ SECRET = os.environ["JWT_SECRET"]
 ## What It Leaves Out
 
 - Empty defaults, and defaults computed at run time such as `secrets.token_hex()`.
-- A default that the program compares with the key before it raises, exits or replaces the key.
+- A default that the program compares with the key before it raises, exits or replaces the key, also if it does so only in some modes, such as production.
 - Assignments that a later one in the same scope always overwrites.
 - Verification calls that name only asymmetric algorithms or turn verification off.
 - Files under a test, example, sample, demo, docs, benchmark, CI, `dev` or `local` path.
