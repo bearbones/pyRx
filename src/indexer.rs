@@ -132,7 +132,9 @@ pub fn index_module_str(
 /// Detects Python 3.15 (PEP 810) `lazy import ...` and `lazy from ... import ...` statements,
 /// removing the 5-byte `lazy ` prefix while padding 5 spaces at the end of the line so
 /// indentation, line numbers, and subsequent line byte offsets remain identical.
-fn preprocess_pep810_lazy_imports(source: &str) -> (std::borrow::Cow<'_, str>, BTreeSet<u32>) {
+pub(crate) fn preprocess_pep810_lazy_imports(
+    source: &str,
+) -> (std::borrow::Cow<'_, str>, BTreeSet<u32>) {
     let mut lazy_lines = BTreeSet::new();
     for (idx, line) in source.lines().enumerate() {
         let trimmed = line.trim_start();

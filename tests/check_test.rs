@@ -24,8 +24,8 @@ fn create_temp_workspace(name: &str) -> PathBuf {
     dir
 }
 
-fn build_all_16_checks_repo() -> PathBuf {
-    let root = create_temp_workspace("check_all_16");
+fn build_all_17_checks_repo() -> PathBuf {
+    let root = create_temp_workspace("check_all_17");
     fs::write(
         root.join("pyproject.toml"),
         r#"[project]
@@ -172,6 +172,12 @@ async def handle_request_async() -> int:
     sync_sleep_helper()
     return 42
 
+def read_header(stream) -> bytes:
+    data = b""
+    while len(data) < 8:
+        data += stream.read(8 - len(data))
+    return data
+
 def open_raw_log_file(path: str):
     return open(path, "w")
 "#,
@@ -250,9 +256,9 @@ def test_helper() -> None:
 }
 
 #[test]
-fn test_all_16_checks_fire_accurately() {
-    assert_eq!(ALL_CHECKS.len(), 16);
-    let root = build_all_16_checks_repo();
+fn test_all_17_checks_fire_accurately() {
+    assert_eq!(ALL_CHECKS.len(), 17);
+    let root = build_all_17_checks_repo();
     let sel = SourceSelectionOptions {
         project_root: Some(root.clone()),
         ..Default::default()
@@ -417,7 +423,7 @@ def unsuppressed_unused() -> int:
 
 #[test]
 fn test_exception_contract_divergence_includes_base_contract_location() {
-    let root = build_all_16_checks_repo();
+    let root = build_all_17_checks_repo();
     let sel = SourceSelectionOptions {
         project_root: Some(root.clone()),
         ..Default::default()
@@ -811,7 +817,7 @@ fail = false
 }
 
 #[test]
-fn test_all_16_check_docs_exist() {
+fn test_all_17_check_docs_exist() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let docs_dir = manifest_dir.join("docs").join("checks");
     assert!(

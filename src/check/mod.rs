@@ -5,6 +5,8 @@ pub mod exceptions;
 mod impact;
 pub mod imports;
 pub mod reachability;
+mod read_loops;
+mod source;
 pub mod sprawl;
 
 use crate::diff::parse_unified_diff;
@@ -163,6 +165,13 @@ pub const ALL_CHECKS: &[CheckDescriptor] = &[
         default_enabled: true,
         default_severity: CheckSeverity::Error,
         description: "async def coroutines that transitively call synchronous blocking operations",
+    },
+    CheckDescriptor {
+        name: "stalled-read-loop",
+        category: "async",
+        default_enabled: false,
+        default_severity: CheckSeverity::Warning,
+        description: "while loops over a stream that never end once the stream has no more data",
     },
     CheckDescriptor {
         name: "lock-order-inversion",
@@ -972,6 +981,7 @@ pub fn run_checks(
     patch_text: Option<&str>,
 ) -> CheckRunReport {
     let mut raw_findings = Vec::new();
+    let mut check_failures: BTreeMap<String, String> = BTreeMap::new();
 
     // Category A: Sprawl & Consolidation
     if cfg.enabled_checks.contains("semantic-clone") {
@@ -1058,6 +1068,13 @@ pub fn run_checks(
     if cfg.enabled_checks.contains("unowned-resource-return") {
         let sev = cfg.severities["unowned-resource-return"];
         raw_findings.extend(async_conc::check_unowned_resource_return(index, sev));
+    }
+
+    if cfg.enabled_checks.contains("stalled-read-loop") {
+        let sev = cfg.severities["stalled-read-loop"];
+        let (findings, unavailable) = read_loops::check(index, sev);
+        raw_findings.extend(findings);
+        check_failures.extend(unavailable);
     }
 
     // Category E: Import Graph & Module Initialization
@@ -1189,8 +1206,9 @@ pub fn run_checks(
     let mut failed = 0usize;
     let mut module_rows = Vec::new();
     for m in &index.meta.modules {
+        let check_failure = check_failures.get(&m.file);
         let status_str = match m.outcome {
-            ParseOutcome::Indexed => {
+            ParseOutcome::Indexed if check_failure.is_none() => {
                 analyzed += 1;
                 "analyzed"
             }
@@ -1198,7 +1216,7 @@ pub fn run_checks(
                 failed += 1;
                 "partial"
             }
-            ParseOutcome::Failed => {
+            ParseOutcome::Indexed | ParseOutcome::Failed => {
                 failed += 1;
                 "failed"
             }
@@ -1207,7 +1225,7 @@ pub fn run_checks(
             file: m.file.clone(),
             module: m.module_name.clone(),
             status: status_str.to_string(),
-            detail: m.error_detail.clone(),
+            detail: check_failure.cloned().or_else(|| m.error_detail.clone()),
         });
     }
 
