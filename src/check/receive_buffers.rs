@@ -9,7 +9,8 @@ use crate::graph::ProgramIndex;
 use crate::model::EntityKind;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{
-    ExceptHandler, Expr, ExprCall, Operator, Stmt, StmtClassDef, StmtFunctionDef, UnaryOp,
+    ExceptHandler, Expr, ExprCall, MatchCase, Operator, Stmt, StmtClassDef, StmtFunctionDef,
+    UnaryOp,
 };
 use ruff_text_size::{Ranged, TextRange};
 use std::collections::{BTreeMap, BTreeSet};
@@ -65,7 +66,7 @@ pub(super) fn check(
             .iter()
             .filter_map(|name| Some(classes.get(name)?.1))
             .collect();
-        if !starts_empty(&family, &buffer.name) || has_limit(&family, method, &buffer) {
+        if !starts_empty(&family, &buffer.name) || has_limit(&family, method, &buffer, &received) {
             continue;
         }
         let mut writes = buffer.writes.iter();
@@ -259,17 +260,18 @@ impl<'a> Visitor<'a> for Kept {
 
 /// The target and the data of `target += data`, `target.append(data)` and similar.
 fn appended(stmt: &Stmt) -> Option<(&Expr, &Expr)> {
-    match stmt {
-        Stmt::AugAssign(s) if s.op == Operator::Add => Some((&s.target, &s.value)),
-        Stmt::Expr(s) => {
-            let call = s.value.as_call_expr()?;
-            let method = call.func.as_attribute_expr()?;
-            let adds = matches!(method.attr.as_str(), "append" | "extend" | "write");
-            match &*call.arguments.args {
-                [data] if adds => Some((&method.value, data)),
-                _ => None,
-            }
-        }
+    let value = match stmt {
+        Stmt::AugAssign(s) if s.op == Operator::Add => return Some((&s.target, &s.value)),
+        Stmt::Expr(s) => &s.value,
+        Stmt::Assign(s) => &s.value,
+        Stmt::Return(s) => s.value.as_ref()?,
+        _ => return None,
+    };
+    let call = value.as_call_expr()?;
+    let method = call.func.as_attribute_expr()?;
+    let adds = matches!(method.attr.as_str(), "append" | "extend" | "write");
+    match &*call.arguments.args {
+        [data] if adds => Some((&method.value, data)),
         _ => None,
     }
 }
@@ -343,11 +345,20 @@ type Paths = BTreeSet<Path>;
 /// Follows all paths through a callback for one write to a buffer.
 struct Walk<'a> {
     name: &'a str,
+    data: &'a str,
     received: &'a BTreeSet<String>,
     write: TextRange,
+    exits: Exits,
+}
+
+/// Paths that left the statement being run, and still have to run `finally` blocks.
+#[derive(Default)]
+struct Exits {
     returned: Paths,
-    /// Paths that left the current loop iteration early.
-    jumped: Paths,
+    broken: Paths,
+    continued: Paths,
+    /// With the name of the exception, if the statement gives one.
+    raised: Vec<(Option<String>, Paths)>,
 }
 
 /// Whether a call can keep the data that `write` adds, and nothing then stops the peer.
@@ -357,15 +368,22 @@ fn is_unlimited(
     received: &BTreeSet<String>,
     write: TextRange,
 ) -> bool {
+    let Some(data) = callback.parameters.iter().nth(1) else {
+        return false;
+    };
     let mut walk = Walk {
         name,
+        data: data.name().as_str(),
         received,
         write,
-        returned: Paths::new(),
-        jumped: Paths::new(),
+        exits: Exits::default(),
     };
     let mut paths = walk.run(&callback.body, Paths::from([Path::default()]));
-    paths.append(&mut walk.returned);
+    paths.extend(walk.exits.returned);
+    // Both frameworks close the connection when the callback raises.
+    for (_, raised) in walk.exits.raised {
+        paths.extend(stopped(raised));
+    }
     // A callback that closes the connection for some data is assumed to check for too much.
     !paths.iter().any(|path| path.written && path.stopped) && paths.iter().any(|path| path.grown)
 }
@@ -383,16 +401,27 @@ impl Walk<'_> {
             Stmt::FunctionDef(_) | Stmt::ClassDef(_) => paths,
             Stmt::Return(s) => {
                 let paths = self.evaluate(s.value.as_deref(), paths);
-                self.returned.extend(paths);
+                let paths: Paths = paths
+                    .into_iter()
+                    .map(|path| self.apply(stmt, path))
+                    .collect();
+                self.exits.returned.extend(paths);
                 Paths::new()
             }
-            // Both frameworks close the connection when the callback raises.
-            Stmt::Raise(_) => {
-                self.returned.extend(stopped(paths));
+            Stmt::Raise(s) => {
+                let exception = s.exc.as_deref().map(|exception| match exception {
+                    Expr::Call(call) => &*call.func,
+                    _ => exception,
+                });
+                self.exits.raised.push((exception.and_then(dotted), paths));
                 Paths::new()
             }
-            Stmt::Break(_) | Stmt::Continue(_) => {
-                self.jumped.extend(paths);
+            Stmt::Break(_) => {
+                self.exits.broken.extend(paths);
+                Paths::new()
+            }
+            Stmt::Continue(_) => {
+                self.exits.continued.extend(paths);
                 Paths::new()
             }
             Stmt::If(s) => {
@@ -410,20 +439,21 @@ impl Walk<'_> {
             }
             Stmt::Match(s) => {
                 let paths = self.evaluate(Some(&s.subject), paths);
-                let mut after = paths.clone();
+                let covers_rest =
+                    |case: &MatchCase| case.guard.is_none() && case.pattern.is_irrefutable();
+                let mut after = Paths::new();
+                if !s.cases.iter().any(covers_rest) {
+                    after.extend(paths.iter().cloned());
+                }
                 for case in &s.cases {
                     after.extend(self.run(&case.body, paths.clone()));
                 }
                 after
             }
-            Stmt::While(s) => {
-                let after = self.repeat(Some(&s.test), &s.body, paths);
-                self.run(&s.orelse, after)
-            }
+            Stmt::While(s) => self.repeat(Some(&s.test), &s.body, &s.orelse, paths),
             Stmt::For(s) => {
                 let paths = self.evaluate(Some(&s.iter), paths);
-                let after = self.repeat(None, &s.body, paths);
-                self.run(&s.orelse, after)
+                self.repeat(None, &s.body, &s.orelse, paths)
             }
             Stmt::With(s) => {
                 let exprs = s.items.iter().map(|item| &item.context_expr);
@@ -431,6 +461,7 @@ impl Walk<'_> {
                 self.run(&s.body, paths)
             }
             Stmt::Try(s) => {
+                let outer = std::mem::take(&mut self.exits);
                 // An exception can leave the body after any statement.
                 let mut raised = paths.clone();
                 let mut after = paths;
@@ -438,11 +469,35 @@ impl Walk<'_> {
                     after = self.step(stmt, after);
                     raised.extend(after.iter().cloned());
                 }
+                let handles = |exception: &Option<String>| {
+                    s.handlers.iter().any(|handler| {
+                        let ExceptHandler::ExceptHandler(handler) = handler;
+                        catches(handler.type_.as_deref(), exception.as_deref())
+                    })
+                };
+                let (caught, uncaught) = std::mem::take(&mut self.exits.raised)
+                    .into_iter()
+                    .partition(|(exception, _)| handles(exception));
+                self.exits.raised = uncaught;
+                raised.extend(caught.into_iter().flat_map(|(_, paths)| paths));
                 after = self.run(&s.orelse, after);
                 for ExceptHandler::ExceptHandler(handler) in &s.handlers {
                     after.extend(self.run(&handler.body, raised.clone()));
                 }
-                self.run(&s.finalbody, after)
+
+                let exits = std::mem::replace(&mut self.exits, outer);
+                let after = self.run(&s.finalbody, after);
+                let returned = self.run(&s.finalbody, exits.returned);
+                self.exits.returned.extend(returned);
+                let broken = self.run(&s.finalbody, exits.broken);
+                self.exits.broken.extend(broken);
+                let continued = self.run(&s.finalbody, exits.continued);
+                self.exits.continued.extend(continued);
+                for (exception, paths) in exits.raised {
+                    let paths = self.run(&s.finalbody, paths);
+                    self.exits.raised.push((exception, paths));
+                }
+                after
             }
             _ => {
                 let paths = self.mark_stopped(paths, |matches| any_expr_in([stmt], matches));
@@ -454,20 +509,34 @@ impl Walk<'_> {
         }
     }
 
-    fn repeat(&mut self, test: Option<&Expr>, body: &[Stmt], paths: Paths) -> Paths {
-        let outer = std::mem::take(&mut self.jumped);
+    fn repeat(
+        &mut self,
+        test: Option<&Expr>,
+        body: &[Stmt],
+        orelse: &[Stmt],
+        paths: Paths,
+    ) -> Paths {
+        let outer_broken = std::mem::take(&mut self.exits.broken);
+        let outer_continued = std::mem::take(&mut self.exits.continued);
         let mut seen = self.evaluate(test, paths);
         loop {
+            let raised = self.exits.raised.len();
             let mut next = self.run(body, seen.clone());
-            next.append(&mut self.jumped);
+            next.append(&mut self.exits.continued);
             let mut next = self.evaluate(test, next);
             next.extend(seen.iter().cloned());
             if next == seen {
-                self.jumped = outer;
-                return seen;
+                break;
             }
+            // The next pass finds these again.
+            self.exits.raised.truncate(raised);
             seen = next;
         }
+        let broken = std::mem::replace(&mut self.exits.broken, outer_broken);
+        self.exits.continued = outer_continued;
+        let mut after = self.run(orelse, seen);
+        after.extend(broken);
+        after
     }
 
     fn evaluate(&self, expr: Option<&Expr>, paths: Paths) -> Paths {
@@ -489,18 +558,14 @@ impl Walk<'_> {
     }
 
     /// Whether the expression pauses reading, closes the connection, or passes on the length
-    /// of the new data.
+    /// of the new data to something other than a log.
     fn stops(&self, expr: &Expr) -> bool {
         let Expr::Call(call) = expr else {
             return false;
         };
-        let method = call.func.as_attribute_expr();
-        method.is_some_and(|method| stops_peer(&method.attr))
-            || call
-                .arguments
-                .args
-                .iter()
-                .any(|arg| measures(arg, self.received))
+        let mut args = call.arguments.args.iter();
+        stops_peer(&call.func)
+            || !is_log(&call.func) && args.any(|arg| measures(arg, self.received))
     }
 
     fn apply(&self, stmt: &Stmt, mut path: Path) -> Path {
@@ -514,10 +579,17 @@ impl Walk<'_> {
             path.grown |= is_write && !path.fresh;
         }
         for (target, value) in assigned(stmt) {
-            let has_total = mentions(value, |name| path.totals.contains(name));
-            let joins = is_joined(value, self.name) && !path.fresh;
+            let is_short = is_empty_buffer(value) || is_fixed_slice(value);
+            let has_total = !is_short && mentions(value, |name| path.totals.contains(name));
+            let joins = !is_short && is_joined(value, self.name) && !path.fresh;
+            // `self.buffer[:] = value`
+            let target = match target {
+                Expr::Subscript(part) if is_whole_slice(&part.slice) => &part.value,
+                _ => target,
+            };
             if is_buffer(target) {
-                if is_empty_buffer(value) || is_fixed_slice(value) {
+                let is_new = value.is_literal_expr() || dotted(value).as_deref() == Some(self.data);
+                if is_short || is_new {
                     path.grown = false;
                     path.fresh = true;
                 } else if joins || has_total {
@@ -537,6 +609,22 @@ impl Walk<'_> {
     }
 }
 
+/// Whether a handler for `handled` catches the named exception. Unrelated names may still
+/// be base classes, which is not known here.
+fn catches(handled: Option<&Expr>, exception: Option<&str>) -> bool {
+    match handled {
+        None => true,
+        Some(Expr::Tuple(tuple)) => tuple
+            .elts
+            .iter()
+            .any(|handled| catches(Some(handled), exception)),
+        Some(handled) => dotted(handled).is_some_and(|handled| {
+            matches!(handled.as_str(), "Exception" | "BaseException")
+                || Some(handled.as_str()) == exception
+        }),
+    }
+}
+
 fn stopped(paths: Paths) -> Paths {
     let stop = |path| Path {
         stopped: true,
@@ -552,7 +640,7 @@ fn removes_old(stmt: &Stmt, is_buffer: &impl Fn(&Expr) -> bool) -> bool {
             return false;
         };
         match (slice.lower.as_deref(), slice.upper.as_deref()) {
-            (None, None) => true,
+            (None, None) => is_whole_slice(index),
             (None, Some(upper)) => is_negative_constant(upper),
             (Some(lower), None) => is_constant(lower),
             _ => false,
@@ -568,6 +656,11 @@ fn removes_old(stmt: &Stmt, is_buffer: &impl Fn(&Expr) -> bool) -> bool {
         }),
         _ => false,
     }
+}
+
+fn is_whole_slice(index: &Expr) -> bool {
+    matches!(index, Expr::Slice(slice)
+        if slice.lower.is_none() && slice.upper.is_none() && slice.step.is_none())
 }
 
 /// `data[-LIMIT:]` or `data[:LIMIT]` with a constant limit.
@@ -608,11 +701,15 @@ fn is_len(call: &ExprCall) -> bool {
     matches!(&*call.func, Expr::Name(function) if function.id.as_str() == "len")
 }
 
-/// Whether a method name says that it pauses reading or closes the connection, such as
-/// `pause_reading`, `pauseProducing` or `loseConnection`, but not `is_paused`.
-fn stops_peer(name: &str) -> bool {
+/// Whether a call of this method pauses reading or closes the connection, judging by its
+/// name: `pause_reading`, `loseConnection` or `transport.close`, but not `is_paused` or
+/// `file.close`.
+fn stops_peer(function: &Expr) -> bool {
+    let Expr::Attribute(method) = function else {
+        return false;
+    };
     let mut words = vec![String::new()];
-    for c in name.chars() {
+    for c in method.attr.chars() {
         if c == '_' || c.is_uppercase() {
             words.push(String::new());
         }
@@ -620,8 +717,47 @@ fn stops_peer(name: &str) -> bool {
             word.extend(c.to_lowercase());
         }
     }
+    words.retain(|word| !word.is_empty());
     let stops = ["pause", "close", "abort", "disconnect", "lose", "stop"];
-    words.iter().any(|word| stops.contains(&word.as_str()))
+    if !words.iter().any(|word| stops.contains(&word.as_str())) {
+        return false;
+    }
+    if words.len() > 1 || words[0] == "pause" {
+        return true;
+    }
+    let receiver = dotted(&method.value).unwrap_or_default().to_lowercase();
+    let peers = [
+        "transport",
+        "conn",
+        "protocol",
+        "channel",
+        "sock",
+        "peer",
+        "client",
+        "session",
+        "producer",
+        "writer",
+        "stream",
+    ];
+    receiver == "self" || peers.iter().any(|peer| receiver.contains(peer))
+}
+
+fn is_log(function: &Expr) -> bool {
+    let name = dotted(function).unwrap_or_default();
+    let last = name.rsplit('.').next().unwrap_or_default();
+    matches!(
+        last,
+        "print"
+            | "log"
+            | "msg"
+            | "debug"
+            | "info"
+            | "warning"
+            | "warn"
+            | "error"
+            | "critical"
+            | "exception"
+    )
 }
 
 /// `self.attribute`, if the expression is one.
@@ -730,7 +866,12 @@ fn starts_empty(family: &[&StmtClassDef], name: &str) -> bool {
 
 /// Whether the length of the buffer is checked anywhere in the class, or a consumer takes
 /// items out of it.
-fn has_limit(family: &[&StmtClassDef], callback: &StmtFunctionDef, buffer: &Buffer) -> bool {
+fn has_limit(
+    family: &[&StmtClassDef],
+    callback: &StmtFunctionDef,
+    buffer: &Buffer,
+    received: &BTreeSet<String>,
+) -> bool {
     let is_buffer = |name: &str| name == buffer.name;
     let measures_or_takes = |expr: &Expr| {
         let Expr::Call(call) = expr else {
@@ -752,10 +893,14 @@ fn has_limit(family: &[&StmtClassDef], callback: &StmtFunctionDef, buffer: &Buff
         }
     };
     // A count of the received bytes is compared with something.
-    let mut counters = Counters::default();
+    let mut counters = Counters {
+        data: received,
+        buffer: &buffer.name,
+        found: BTreeSet::new(),
+    };
     counters.visit_body(&callback.body);
     let compares_counter = |expr: &Expr| {
-        matches!(expr, Expr::Compare(_)) && mentions(expr, |name| counters.0.contains(name))
+        matches!(expr, Expr::Compare(_)) && mentions(expr, |name| counters.found.contains(name))
     };
     family.iter().any(|class| {
         any_expr_in(&class.body, |expr| {
@@ -764,33 +909,36 @@ fn has_limit(family: &[&StmtClassDef], callback: &StmtFunctionDef, buffer: &Buff
     })
 }
 
-/// Names to which a length is added.
-#[derive(Default)]
-struct Counters(BTreeSet<String>);
+/// Names to which the length of received data is added.
+struct Counters<'a> {
+    data: &'a BTreeSet<String>,
+    buffer: &'a str,
+    found: BTreeSet<String>,
+}
 
-impl<'a> Visitor<'a> for Counters {
+impl<'a> Visitor<'a> for Counters<'_> {
     fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        let is_data = |name: &str| name == self.buffer || self.data.contains(name);
         let has_length = |expr: &Expr| {
-            any_expr(
-                expr,
-                |expr| matches!(expr, Expr::Call(call) if is_len(call)),
-            )
+            any_expr(expr, |expr| {
+                matches!(expr, Expr::Call(call) if is_len(call)
+                    && call.arguments.args.iter().any(|arg| mentions(arg, is_data)))
+            })
         };
+        let mut found = Vec::new();
         if let Stmt::AugAssign(s) = stmt {
             if has_length(&s.value) {
-                self.0.extend(dotted(&s.target));
+                found.extend(dotted(&s.target));
             }
         }
         for (target, value) in assigned(stmt) {
             let name = dotted(target);
-            if has_length(value)
-                && operands(value)
-                    .into_iter()
-                    .any(|operand| dotted(operand) == name)
-            {
-                self.0.extend(name);
+            let mut operands = operands(value).into_iter();
+            if has_length(value) && operands.any(|operand| dotted(operand) == name) {
+                found.extend(name);
             }
         }
+        self.found.extend(found);
         walk_stmt(self, stmt);
     }
 }

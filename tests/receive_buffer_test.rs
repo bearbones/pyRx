@@ -117,6 +117,23 @@ fn received_data_kept_without_a_limit_is_reported() {
         ("b''", "self.buffer = data + self.buffer"),
         ("b''", "self.buffer = self.buffer + data + b'\\n'"),
         ("deque(maxlen=None)", "self.buffer.append(data)"),
+        // `break` skips the `else` suite.
+        (
+            "bytearray()",
+            "self.buffer.extend(data)\nwhile self.scan():\n    if self.partial():\n        break\nelse:\n    self.buffer.clear()",
+        ),
+        ("b''", "self.buffer += data\nlogger.info('%d', len(data))"),
+        ("io.BytesIO()", "return self.buffer.write(data)"),
+        ("io.BytesIO()", "written = self.buffer.write(data)"),
+        (
+            "b''",
+            "self.buffer += data\ntry:\n    if self.partial():\n        raise ValueError\nexcept ValueError:\n    return",
+        ),
+        (
+            "b''",
+            "self.offset += len(self.prefix)\nif self.offset > 9:\n    self.log()\nself.buffer += data",
+        ),
+        ("b''", "self.buffer += data\nself.file.close()"),
         // An attribute with a similar name is not a call that closes.
         (
             "b''",
@@ -219,6 +236,36 @@ fn limited_and_consumed_buffers_are_silent() {
         (
             "[]",
             "self.size = self.size + len(data)\nif self.size > 4096:\n    return\nself.buffer.append(data)",
+            "",
+        ),
+        (
+            "bytearray()",
+            "try:\n    self.buffer += data\n    return self.feed()\nfinally:\n    self.buffer.clear()",
+            "",
+        ),
+        (
+            "b''",
+            "joined = self.buffer + data\njoined = joined[-4096:]\nself.buffer = joined",
+            "",
+        ),
+        (
+            "b''",
+            "self.buffer += data\nself.feed()\nself.buffer = data",
+            "",
+        ),
+        (
+            "bytearray()",
+            "self.buffer += data\nself.buffer[:] = self.buffer[-4096:]",
+            "",
+        ),
+        (
+            "bytearray()",
+            "self.buffer += data\nself.buffer[:] = b''",
+            "",
+        ),
+        (
+            "bytearray()",
+            "self.buffer += data\nmatch self.state:\n    case 1:\n        self.buffer.clear()\n    case _:\n        del self.buffer[4:]",
             "",
         ),
         ("deque(maxlen=5)", "self.buffer.append(data)", ""),
