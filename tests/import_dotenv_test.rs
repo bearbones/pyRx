@@ -1,5 +1,6 @@
 //! `import-side-effects` and implicit `.env` loading.
 use pyrx::check::{ResolvedCheckConfig, run_checks};
+use pyrx::graph::ProgramIndex;
 use pyrx::workspace::SourceSelectionOptions;
 use std::fs;
 
@@ -16,6 +17,13 @@ fn kinds(files: &[(&str, &str)]) -> Vec<String> {
 
 /// Kind and file of every `import-side-effects` finding.
 fn findings(files: &[(&str, &str)]) -> Vec<(String, String)> {
+    let (_dir, index, config) = analyze(files);
+    let report = run_checks(&index, &config, None, None);
+    let found = report.findings.iter();
+    found.map(|f| (f.kind.clone(), f.file.clone())).collect()
+}
+
+fn analyze(files: &[(&str, &str)]) -> (tempfile::TempDir, ProgramIndex, ResolvedCheckConfig) {
     let dir = tempfile::tempdir().unwrap();
     fs::write(
         dir.path().join("pyproject.toml"),
@@ -35,11 +43,7 @@ fn findings(files: &[(&str, &str)]) -> Vec<(String, String)> {
     let config =
         ResolvedCheckConfig::load_and_resolve(dir.path(), None, Some("import-side-effects"))
             .unwrap();
-    run_checks(&index, &config, None, None)
-        .findings
-        .iter()
-        .map(|f| (f.kind.clone(), f.file.clone()))
-        .collect()
+    (dir, index, config)
 }
 
 const IMPORTER: (&str, &str) = ("app.py", "from settings import KEY\n");
@@ -75,6 +79,7 @@ fn explicit_or_deferred_loading_is_accepted() {
         "load_dotenv(**OPTIONS)",
         "def setup():\n    load_dotenv()",
         "if __name__ == '__main__':\n    load_dotenv()",
+        "def setup():\n    if __name__ == '__main__':\n        load_dotenv()\n\nsetup()",
         "def load_dotenv():\n    return None\n\nload_dotenv()",
     ] {
         let files = [IMPORTER, ("settings.py", &*settings(load))];
@@ -120,4 +125,27 @@ fn an_accepted_load_does_not_hide_a_later_effect() {
     let source = "import subprocess\nfrom dotenv import load_dotenv\n\n\
         def setup():\n    load_dotenv()\n    subprocess.run(['true'])\n\nsetup()\n";
     assert_eq!(kinds(&[("script.py", source)]), ["subprocess_execution"]);
+    let importer = ("app.py", "import script\n");
+    let mut both = kinds(&[("script.py", source), importer]);
+    both.sort();
+    assert_eq!(both, ["implicit_dotenv_load", "subprocess_execution"]);
+}
+
+#[test]
+fn a_skill_script_is_not_an_imported_module() {
+    let source = settings("load_dotenv()");
+    let skill = ("tool/SKILL.md", "# Tool\n");
+    let script = ("tool/scripts/fetch.py", &*source);
+    assert!(reported(&[skill, script]).is_empty());
+}
+
+#[test]
+fn a_patch_that_adds_the_first_importer_reports_the_module() {
+    let source = settings("load_dotenv()");
+    let (_dir, index, config) = analyze(&[IMPORTER, ("settings.py", &source)]);
+    let patch = "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n\
+        @@ -0,0 +1 @@\n+from settings import KEY\n";
+    let report = run_checks(&index, &config, None, Some(patch));
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!(report.findings[0].evidence[0].file, "app.py");
 }

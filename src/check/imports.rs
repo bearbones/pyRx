@@ -28,8 +28,6 @@ pub fn check_import_side_effects(index: &ProgramIndex, severity: CheckSeverity) 
         }
     }
 
-    let loaded_by_others = modules_loaded_by_others(index);
-
     // 2. Check unguarded `<module>` calls that directly or transitively perform I/O, subprocesses, or thread spawning
     for mod_ent in &index.entities {
         if mod_ent.kind != EntityKind::Module {
@@ -47,21 +45,13 @@ pub fn check_import_side_effects(index: &ProgramIndex, severity: CheckSeverity) 
             ) {
                 continue;
             }
-            if let Some(ctx) = index.contexts.get(top_edge.context_id as usize) {
-                let in_main_or_tc = ctx.guards.iter().any(|g| {
-                    g.in_true_branch
-                        && matches!(g.kind, GuardKind::MainGuard | GuardKind::TypeChecking)
-                });
-                if in_main_or_tc {
-                    continue;
-                }
+            if !runs_on_import(top_edge, index) {
+                continue;
             }
 
             // Check if `top_edge.callee` directly or transitively executes an impure import-time side effect
-            // A script may load its own `.env`; a module must not do it to its importers.
-            let own_env = !loaded_by_others.contains(mod_ent.module.as_str());
             if let Some((effect_kind, effect_callee, chain)) =
-                find_transitive_side_effect(top_edge, index, own_env)
+                find_transitive_side_effect(top_edge, index)
             {
                 let path_str = if chain.len() <= 1 {
                     effect_callee.clone()
@@ -90,46 +80,33 @@ pub fn check_import_side_effects(index: &ProgramIndex, severity: CheckSeverity) 
     findings
 }
 
-/// Modules that run on behalf of other code: imported by a module that is not a test,
-/// or named by a configured entry point such as a console script. Loading a module
-/// also runs the packages that contain it.
-fn modules_loaded_by_others(index: &ProgramIndex) -> BTreeSet<String> {
-    let mut loaded = BTreeSet::new();
-    let mut add = |name: &str| {
-        let mut name = name;
-        while loaded.insert(name.to_string()) {
-            let Some((package, _)) = name.rsplit_once('.') else {
-                break;
-            };
-            name = package;
-        }
-    };
-    for import in &index.imports {
-        if import.is_type_checking
-            || crate::workspace::is_test_path(&import.file, &import.importer_module)
-        {
-            continue;
-        }
-        if let Some(symbol) = &import.imported_symbol {
-            add(&format!("{}.{symbol}", import.target_module));
-        }
-        add(&import.target_module);
-    }
-    for entry in &index.meta.configured_entry_points {
-        add(entry.split(':').next().unwrap_or(entry));
-    }
-    loaded
+/// Whether a call is outside `if __name__ == "__main__":` and `if TYPE_CHECKING:`.
+pub(super) fn runs_on_import(call: &CallEdge, index: &ProgramIndex) -> bool {
+    let context = index.contexts.get(call.context_id as usize);
+    !context.is_some_and(|context| {
+        context.guards.iter().any(|guard| {
+            guard.in_true_branch
+                && matches!(guard.kind, GuardKind::MainGuard | GuardKind::TypeChecking)
+        })
+    })
 }
 
 fn find_transitive_side_effect(
     top_edge: &CallEdge,
     index: &ProgramIndex,
-    allow_implicit_dotenv: bool,
 ) -> Option<(&'static str, String, Vec<CallEdge>)> {
-    let classify = |edge: &CallEdge| {
-        classify_side_effect_call(&edge.callee, &edge.arg_constants)
-            .filter(|kind| !(allow_implicit_dotenv && *kind == IMPLICIT_DOTENV))
-    };
+    let classify = |edge: &CallEdge| classify_side_effect_call(&edge.callee, &edge.arg_constants);
+    find_effect(top_edge, index, &classify, true)
+}
+
+/// Nearest call that `classify` accepts among the calls `top_edge` leads to, with the
+/// path to it. `env_mutation` also accepts functions that change `os.environ`.
+pub(super) fn find_effect(
+    top_edge: &CallEdge,
+    index: &ProgramIndex,
+    classify: &dyn Fn(&CallEdge) -> Option<&'static str>,
+    env_mutation: bool,
+) -> Option<(&'static str, String, Vec<CallEdge>)> {
     if let Some(kind) = classify(top_edge) {
         return Some((kind, top_edge.callee.clone(), vec![top_edge.clone()]));
     }
@@ -146,10 +123,11 @@ fn find_transitive_side_effect(
 
     while let Some((cur, path)) = queue.pop_front() {
         // Check if `cur` mutates os.environ
-        if index
-            .env_accesses
-            .iter()
-            .any(|a| a.is_mutation && a.enclosing_entity == cur)
+        if env_mutation
+            && index
+                .env_accesses
+                .iter()
+                .any(|a| a.is_mutation && a.enclosing_entity == cur)
         {
             return Some(("env_mutation", cur, path));
         }
@@ -172,8 +150,6 @@ fn find_transitive_side_effect(
     }
     None
 }
-
-const IMPLICIT_DOTENV: &str = "implicit_dotenv_load";
 
 fn classify_side_effect_call(
     callee: &str,
@@ -229,15 +205,6 @@ fn classify_side_effect_call(
         "threading.Thread" | "multiprocessing.Process" | "Thread.start" | "Process.start"
     ) {
         return Some("thread_or_process_spawn");
-    }
-    // Without a path or stream, python-dotenv searches upwards for a `.env` file.
-    if matches!(callee, "dotenv.load_dotenv" | "dotenv.main.load_dotenv")
-        && !arg_constants.iter().any(|(k, v)| {
-            matches!(k.as_str(), "0" | "1" | "dotenv_path" | "stream" | "**")
-                && v.as_deref() != Some("None")
-        })
-    {
-        return Some(IMPLICIT_DOTENV);
     }
     None
 }
