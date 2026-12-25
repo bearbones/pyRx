@@ -12,6 +12,7 @@ All notable changes to `pyRx` (`pyrx`) will be documented in this file.
 - Cache raw module facts by content, frontend identity, and entry-point configuration, then relink the graph; support `--no-cache`.
 - Recognize pytest fixture and Home Assistant framework entry points with an opt-out.
 - Reject stale/incomplete indexes and invalid Python output for explicit codemods.
+- `dict-contract-mismatch` no longer treats a key as required when short-circuit operands, early exits, comprehension filters, paired-key validation, or `KeyError` handlers establish that it is optional, and no longer accepts a guard that only partly establishes the key.
 - Add an executable acceptance corpus and a reproducible static depth profiler.
 
 ## [0.1.0] - 2026-10-19
