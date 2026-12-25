@@ -18,6 +18,7 @@ mod source;
 pub mod sprawl;
 mod ssrf;
 mod syntax;
+mod view_querysets;
 mod zmq_pickle;
 
 use crate::diff::parse_unified_diff;
@@ -256,6 +257,13 @@ pub const ALL_CHECKS: &[CheckDescriptor] = &[
         description: "Entry points or lightweight modules that transitively import heavyweight packages at module load time",
     },
     // Category F: Trust Boundaries
+    CheckDescriptor {
+        name: "drf-queryset-bypass",
+        category: "security",
+        default_enabled: false,
+        default_severity: CheckSeverity::Error,
+        description: "Django REST framework handlers that look an object up outside the queryset that the view restricts by request",
+    },
     CheckDescriptor {
         name: "request-path-traversal",
         category: "security",
@@ -1212,6 +1220,12 @@ pub fn run_checks(
     }
 
     // Category F: Trust Boundaries
+    if cfg.enabled_checks.contains("drf-queryset-bypass") {
+        let sev = cfg.severities["drf-queryset-bypass"];
+        let (findings, unavailable) = view_querysets::check(index, sev);
+        raw_findings.extend(findings);
+        check_failures.extend(unavailable);
+    }
     if cfg.enabled_checks.contains("request-path-traversal") {
         let sev = cfg.severities["request-path-traversal"];
         let (findings, unavailable) = request_paths::check(index, sev);

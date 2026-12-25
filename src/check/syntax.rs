@@ -9,6 +9,7 @@ use ruff_python_ast::{
     AnyNodeRef, ExceptHandler, Expr, ExprCall, ExprName, Stmt, StmtClassDef, StmtFunctionDef,
 };
 use ruff_text_size::Ranged;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A module body or function body in which names are looked up.
@@ -122,6 +123,8 @@ pub(super) struct Program<'a> {
     definitions: BTreeSet<String>,
     /// Module-level assignments.
     constants: BTreeMap<String, Vec<(&'a Expr, &'a Module)>>,
+    /// The classes that Python searches for the attributes of each class.
+    orders: OnceCell<BTreeMap<String, Vec<String>>>,
 }
 
 impl<'a> Program<'a> {
@@ -136,6 +139,7 @@ impl<'a> Program<'a> {
             ambiguous: BTreeSet::new(),
             definitions: BTreeSet::new(),
             constants: BTreeMap::new(),
+            orders: OnceCell::new(),
         };
         for module in &sources.modules {
             let (imports, conflicting) = imports(module, &module.body);
@@ -219,28 +223,35 @@ impl<'a> Program<'a> {
         });
     }
 
-    /// A class and its transitive bases, project and external, nearest first. Unlike
-    /// the free function, it also names bases written as `package.module.Class`.
+    /// A class and its transitive bases, project and external, in the order in which Python
+    /// looks for their attributes. Unlike the free function, it also names bases written as
+    /// `package.module.Class`.
     pub fn ancestors(&'a self, class: &str) -> Vec<String> {
-        let mut found = vec![class.to_string()];
-        let mut next = 0;
-        while next < found.len() {
-            if let Some(Class { def, module }) = self.classes.get(&found[next]) {
-                let scope = Scope {
-                    module,
-                    function: None,
-                };
-                for base in def.bases() {
-                    // `Base[Parameter]`
-                    let base = match base {
-                        Expr::Subscript(item) => &item.value,
-                        other => other,
-                    };
-                    let base = self.resolve(scope, base);
-                    found.extend(base.filter(|base| !found.contains(base)));
-                }
-            }
-            next += 1;
+        let orders = self.orders.get_or_init(|| {
+            let bases = self.classes.keys();
+            resolution_orders(&bases.map(|name| (name.clone(), self.bases(name))).collect())
+        });
+        let order = orders.get(class).cloned();
+        order.unwrap_or_else(|| vec![class.to_string()])
+    }
+
+    fn bases(&'a self, class: &str) -> Vec<String> {
+        let Some(Class { def, module }) = self.classes.get(class) else {
+            return Vec::new();
+        };
+        let scope = Scope {
+            module,
+            function: None,
+        };
+        let mut found = Vec::new();
+        for base in def.bases() {
+            // `Base[Parameter]`
+            let base = match base {
+                Expr::Subscript(item) => &item.value,
+                other => other,
+            };
+            let base = self.resolve(scope, base);
+            found.extend(base.filter(|base| !found.contains(base)));
         }
         found
     }
@@ -254,6 +265,21 @@ impl<'a> Program<'a> {
             }
         });
         found
+    }
+
+    /// Values that `name` may have where it is read. Assignments later in a loop are left
+    /// out.
+    pub fn reaching(&'a self, scope: Scope<'a>, name: &ExprName) -> Vec<&'a Expr> {
+        let Some((values, at)) = self.local_values(scope, name.id.as_str()) else {
+            return Vec::new();
+        };
+        let is_own = at.function.map(|f| &f.qname) == scope.function.map(|f| &f.qname);
+        let replaced = scope.function.and_then(|at| last_overwrite(at, name));
+        let reaches = |value: &&&Expr| {
+            value.end() <= name.start() && replaced.is_none_or(|stmt| value.start() >= stmt.start())
+        };
+        let values = values.iter().filter(|value| !is_own || reaches(value));
+        values.copied().collect()
     }
 
     /// Every module body and function body.
@@ -743,6 +769,78 @@ pub(super) fn calls_with_handlers<'a>(body: &'a [Stmt], name: &'a str) -> Callab
     };
     find.visit_body(body);
     find.found
+}
+
+/// The order in which Python searches each class and its bases. If the bases of a class
+/// contradict each other, the nearest ones come first.
+fn resolution_orders(bases: &BTreeMap<String, Vec<String>>) -> BTreeMap<String, Vec<String>> {
+    let mut orders: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for class in bases.keys() {
+        let mut stack = vec![class];
+        let mut open = BTreeSet::from([class]);
+        while let Some(&class) = stack.last() {
+            let direct = bases.get(class).map_or(&[][..], Vec::as_slice);
+            let mut unknown = direct.iter().filter(|base| !orders.contains_key(*base));
+            if let Some(base) = unknown.find(|base| !open.contains(base)) {
+                stack.push(base);
+                open.insert(base);
+                continue;
+            }
+            if !orders.contains_key(class) {
+                let order = linearize(class, direct, &orders);
+                let order = order.unwrap_or_else(|| nearest_first(class, bases));
+                orders.insert(class.clone(), order);
+            }
+            stack.pop();
+        }
+    }
+    orders
+}
+
+/// The C3 linearization of a class, given those of its bases.
+fn linearize(
+    class: &str,
+    direct: &[String],
+    orders: &BTreeMap<String, Vec<String>>,
+) -> Option<Vec<String>> {
+    let inherited = direct.iter().map(|base| orders.get(base));
+    let mut pending: Vec<&[String]> = inherited
+        .map(|order| order.map(Vec::as_slice))
+        .collect::<Option<_>>()?;
+    let mut order = vec![class.to_string()];
+    if let [only] = &pending[..] {
+        order.extend_from_slice(only);
+        return Some(order);
+    }
+    pending.push(direct);
+    loop {
+        pending.retain(|list| !list.is_empty());
+        if pending.is_empty() {
+            return Some(order);
+        }
+        let mut heads = pending.iter().map(|list| &list[0]);
+        let next = heads.find(|head| !pending.iter().any(|list| list[1..].contains(head)))?;
+        for list in &mut pending {
+            if list[0] == *next {
+                *list = &list[1..];
+            }
+        }
+        order.push(next.clone());
+    }
+}
+
+fn nearest_first(class: &str, bases: &BTreeMap<String, Vec<String>>) -> Vec<String> {
+    let mut found = vec![class.to_string()];
+    let mut next = 0;
+    while next < found.len() {
+        for base in bases.get(&found[next]).into_iter().flatten() {
+            if !found.contains(base) {
+                found.push(base.clone());
+            }
+        }
+        next += 1;
+    }
+    found
 }
 
 /// A class and its transitive bases, project and external, nearest first.
