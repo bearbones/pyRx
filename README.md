@@ -94,6 +94,7 @@ pyrx check --project . --baseline .pyrx-baseline.json --patch-file pr.diff
 - **Category B — Reachability & Dead Subgraphs**:
   - [`dead-code`](docs/checks/dead-code.md): Unreachable functions, classes, methods, and mutually-referencing dead helper subgraphs (recognizing `__all__`, `__init__.py` re-exports, Python dunder protocols, nested closures, and `[entry_points]` in `.pyrx.toml`).
   - [`unused-parameter`](docs/checks/unused-parameter.md) *(legacy alias: `unused-parameter-cross-tu`)*: Internal function parameters unread in body or passed identical constants at every call site (exempting dunders, `Protocol`/`ABC`, stubs, and signal handlers; configurable via `unused-parameter.check_dunders` and `unused-parameter.check_constant_args`).
+  - [`zmq-pickle-receive`](docs/checks/zmq-pickle-receive.md): `recv_pyobj()` calls on ZeroMQ sockets with a network address; unpickling the message runs code chosen by its sender.
   - [`test-only-production-code`](docs/checks/test-only-production-code.md): Non-test symbols whose only callers across the entire repository live under `tests/`.
 - **Category C — Interprocedural Exception & Error Boundaries**:
   - [`uncaught-exception-escape`](docs/checks/uncaught-exception-escape.md): Transitive exceptions escaping a declared CLI/RPC/skill entry point without a matching `try`/`except` (`uncaught-exception-escape.check_main = false` by default).

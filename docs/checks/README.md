@@ -20,6 +20,7 @@
 | :--- | :---: | :---: | :--- |
 | [`dead-code`](dead-code.md) | `on` | `warning` | Functions, methods, classes, and mutually-recursive helper subgraphs unreachable from any entry point or public export (`__all__`, `__init__.py`, `[entry_points]`). |
 | [`unused-parameter`](unused-parameter.md) | `off` | `note` | Internal function parameters unread in the function body or passed identical constants at every call site across the repository *(legacy alias: `unused-parameter-cross-tu`)*. |
+| [`zmq-pickle-receive`](zmq-pickle-receive.md) | `off` | `error` | `recv_pyobj()` calls on ZeroMQ sockets with a network address; unpickling the message runs code chosen by its sender. |
 | [`test-only-production-code`](test-only-production-code.md) | `on` | `warning` | Production symbols whose only callers across the entire repository live in test modules (`tests/`). |
 
 ### Category C — Interprocedural Exception & Error Boundaries (`exceptions`)
