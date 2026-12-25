@@ -264,7 +264,7 @@ fn fastapi_users_token_secrets_are_covered() {
 import os
 from fastapi_users import BaseUserManager
 from fastapi_users.authentication import JWTStrategy
-class UserManager(BaseUserManager):
+class UserManager(BaseUserManager[User, str]):
     reset_password_token_secret = os.getenv('RESET_SECRET', 'super_secret')
 def strategy():
     return JWTStrategy(os.getenv('JWT_SECRET', 'super_secret'), lifetime_seconds=3600)

@@ -231,6 +231,11 @@ impl<'a> Program<'a> {
                     function: None,
                 };
                 for base in def.bases() {
+                    // `Base[Parameter]`
+                    let base = match base {
+                        Expr::Subscript(item) => &item.value,
+                        other => other,
+                    };
                     let base = self.resolve(scope, base);
                     found.extend(base.filter(|base| !found.contains(base)));
                 }
