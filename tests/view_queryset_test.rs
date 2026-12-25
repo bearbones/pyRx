@@ -128,6 +128,7 @@ fn a_permission_test_in_the_handler_counts() {
     for test in [
         "        self.check_object_permissions(request, invoice)\n",
         "        if invoice.owner != request.user:\n            raise PermissionDenied()\n",
+        "        principal = request.user\n        if invoice.owner != principal:\n            return Response(status=403)\n",
         "        user = request.user\n        if invoice.owner != user:\n            return Response(status=403)\n",
         "        if invoice.archived:\n            return None\n        elif invoice.owner != request.user:\n            raise PermissionDenied()\n",
     ] {
@@ -298,6 +299,45 @@ class InvoiceViewSet(Tenant):",
     );
     let callees = Vec::from_iter(found[0].evidence.iter().map(|step| step.callee.as_str()));
     assert_eq!(callees, ["views.InvoiceViewSet.get_queryset", &tenant]);
+
+    // Two views that reach different methods through one `super()`.
+    let two = VIEW
+        .replace(
+            "class InvoiceViewSet(viewsets.ModelViewSet):",
+            "class Shared:",
+        )
+        .replace(
+            "return Invoice.objects.filter(owner=self.request.user)",
+            "return super().get_queryset()",
+        );
+    let mixin = |name: &str, field: &str| {
+        format!(
+            "
+class {name}:
+    def get_queryset(self):
+        return Invoice.objects.filter({field}=self.request.user)
+
+class {name}View(Shared, {name}, viewsets.ModelViewSet):
+    pass
+"
+        )
+    };
+    let two = two + &mixin("Own", "owner") + &mixin("Team", "team");
+    assert_eq!(count(&two), 2);
+}
+
+#[test]
+fn an_empty_queryset_for_the_schema_tells_the_model() {
+    let returned = "        return Invoice.objects.filter(owner=self.request.user)";
+    let view = VIEW.replace(
+        returned,
+        "        if getattr(self, 'swagger_fake_view', False):
+            return Invoice.objects.none()
+        return self.request.user.invoices.all()",
+    );
+    assert_eq!(count(&view), 1);
+    let open = view.replace("self.request.user.invoices", "Invoice.objects");
+    assert_eq!(count(&open), 0);
 }
 
 #[test]
@@ -313,6 +353,13 @@ fn a_condition_of_the_class_queryset_is_not_repeated() {
         "queryset = Invoice.objects.filter(deleted=False)",
     );
     assert_eq!(count(&deleted), 1);
+    let same = deleted.replace(LOOKUP, "self.queryset.get(pk=pk)");
+    assert_eq!(count(&same), 0);
+    let named = view.replace(
+        own,
+        "key = self.kwargs['pk']\n        return super().get_queryset().filter(pk=key)",
+    );
+    assert_eq!(count(&named), 0);
     let alias = view.replace(
         LOOKUP,
         "None\n        key = self.kwargs['pk']\n        invoice = Invoice.objects.get(pk=key)",
@@ -452,6 +499,14 @@ fn reads_that_do_not_select_objects_restrict_nobody() {
         (
             "user = self.request.user\n        found = Invoice.objects.all()\n        found = found.filter(owner=user)\n        return found",
             1,
+        ),
+        (
+            "r = self.request\n        req = r\n        return Invoice.objects.filter(year=req.query_params['y'])",
+            0,
+        ),
+        (
+            "if self.request.user.is_staff:\n            log('staff')\n        return Invoice.objects.filter(deleted=False)",
+            0,
         ),
         (
             "return Invoice.objects.filter(owner=owner_of(self.request))",

@@ -37,8 +37,7 @@ pub(super) fn check(
         for handler in methods(&program, &view.ancestors) {
             for finding in bypasses(&view, handler, &restriction, severity) {
                 let position = (finding.file.clone(), finding.line, finding.column);
-                let queryset = &restriction.function.qname;
-                let known = findings.entry((position, queryset));
+                let known = findings.entry((position, restriction.names()));
                 let (_, views) = known.or_insert((finding, Vec::new()));
                 views.push(class.clone());
             }
@@ -152,7 +151,9 @@ impl<'a> View<'a> {
         });
         if let Some(extent) = attribute {
             view.is_attribute_restricted = extent.is_restricted;
-            view.attribute = extent.models.into_iter().next();
+            // `Model.objects.none()` gives no object to look up.
+            let has_objects = extent.is_open || extent.is_restricted;
+            view.attribute = extent.models.into_iter().next().filter(|_| has_objects);
         }
         view
     }
@@ -165,9 +166,11 @@ struct Restriction<'a> {
     inherited: Vec<&'a Function<'a>>,
     /// Models that the queryset may contain.
     models: BTreeSet<String>,
-    /// The field and the part of the URL that it is compared with, if the queryset has no
+    /// The field and the part of the URL that it is compared with, if the methods have no
     /// other condition.
     only_condition: Option<(&'a str, &'a str)>,
+    /// Whether the class attribute `queryset` adds a condition.
+    has_class_condition: bool,
 }
 
 impl<'a> Restriction<'a> {
@@ -185,29 +188,38 @@ impl<'a> Restriction<'a> {
         if !selects_by_client(view.program, &functions, &extents) {
             return None;
         }
-        let is_condition_alone = !extents.iter().any(|extent| extent.has_class_condition);
+        let has_class_condition = extents.iter().any(|extent| extent.has_class_condition);
         let models = extents.into_iter().flat_map(|extent| extent.models);
         let models = BTreeSet::from_iter(models);
         (!models.is_empty()).then_some(Self {
             function,
             models,
-            only_condition: only_condition(&functions).filter(|_| is_condition_alone),
+            only_condition: only_condition(view.program, &functions),
+            has_class_condition,
             inherited: functions.split_off(1),
         })
+    }
+
+    /// Names of the methods that take part.
+    fn names(&self) -> Vec<&'a str> {
+        let methods = std::iter::once(&self.function).chain(&self.inherited);
+        methods.map(|method| method.qname.as_str()).collect()
     }
 }
 
 /// The field of the only condition of a queryset and the part of the URL that it must have.
-fn only_condition<'a>(functions: &[&'a Function<'a>]) -> Option<(&'a str, &'a str)> {
-    let all = functions
-        .iter()
-        .flat_map(|function| calls(function.scope()));
-    let mut conditions = all.filter(|call| {
+fn only_condition<'a>(
+    program: &'a Program<'a>,
+    functions: &[&'a Function<'a>],
+) -> Option<(&'a str, &'a str)> {
+    let scopes = functions.iter().map(|function| function.scope());
+    let all = scopes.flat_map(|scope| calls(scope).into_iter().map(move |call| (scope, call)));
+    let mut conditions = all.filter(|(_, call)| {
         matches!(&*call.func, Expr::Attribute(method)
             if matches!(method.attr.as_str(), "get" | "filter" | "exclude")
                 && !is_request_mapping(&method.value))
     });
-    let (Some(call), None) = (conditions.next(), conditions.next()) else {
+    let (Some((scope, call)), None) = (conditions.next(), conditions.next()) else {
         return None;
     };
     let ([], [condition]) = (&*call.arguments.args, &*call.arguments.keywords) else {
@@ -216,7 +228,14 @@ fn only_condition<'a>(functions: &[&'a Function<'a>]) -> Option<(&'a str, &'a st
     let is_excluded = matches!(&*call.func, Expr::Attribute(method)
         if method.attr.as_str() == "exclude");
     let field = condition.arg.as_ref().filter(|_| !is_excluded)?;
-    Some((field.as_str(), url_part(&condition.value)?))
+    let value = match &condition.value {
+        Expr::Name(name) => match program.reaching(scope, name)[..] {
+            [value] => value,
+            _ => return None,
+        },
+        value => value,
+    };
+    Some((field.as_str(), url_part(value)?))
 }
 
 /// `pk` for `self.kwargs["pk"]` and `self.kwargs.get("pk")`.
@@ -257,7 +276,9 @@ fn selects_by_client<'a>(
         // The returned values and the conditions, with the names that they use.
         let mut pending = Vec::from_iter(program.returned(function).into_iter().flatten());
         for_each_stmt(scope.body(), &mut |stmt| {
-            if let Stmt::If(branch) = stmt {
+            if let Stmt::If(branch) = stmt
+                && decides_values(branch)
+            {
                 pending.extend(tests(branch));
             }
         });
@@ -303,6 +324,21 @@ fn tests(branch: &StmtIf) -> impl Iterator<Item = &Expr> {
     std::iter::once(&*branch.test).chain(others.filter_map(|clause| clause.test.as_ref()))
 }
 
+/// Whether a branch returns or assigns something. Others only log or raise.
+fn decides_values(branch: &StmtIf) -> bool {
+    let mut found = false;
+    let others = branch.elif_else_clauses.iter().map(|clause| &*clause.body);
+    for body in std::iter::once(&*branch.body).chain(others) {
+        for_each_stmt(body, &mut |stmt| {
+            found |= matches!(
+                stmt,
+                Stmt::Return(_) | Stmt::Assign(_) | Stmt::AnnAssign(_) | Stmt::AugAssign(_)
+            );
+        });
+    }
+    found
+}
+
 /// `request` in `request.user.id`
 fn root(mut expr: &Expr) -> Option<&ExprName> {
     loop {
@@ -317,15 +353,28 @@ fn root(mut expr: &Expr) -> Option<&ExprName> {
 /// The dotted form of `expr`: `self.request.user` for `request.user` after
 /// `request = self.request`.
 fn path<'a>(program: &'a Program<'a>, scope: Scope<'a>, expr: &'a Expr) -> Option<String> {
-    let own = dotted(expr)?;
-    let first = root(expr)?;
-    let [value] = program.reaching(scope, first)[..] else {
-        return Some(own);
-    };
-    let Some(start) = dotted(value) else {
-        return Some(own);
-    };
-    Some(format!("{start}{}", &own[first.id.len()..]))
+    let mut path = dotted(expr)?;
+    let mut first = root(expr)?;
+    let mut seen = BTreeSet::new();
+    while seen.insert(std::ptr::from_ref(first)) {
+        let [value] = program.reaching(scope, first)[..] else {
+            break;
+        };
+        let (Some(start), Some(next)) = (dotted(value), root(value)) else {
+            break;
+        };
+        path = format!("{start}{}", &path[first.id.len()..]);
+        first = next;
+    }
+    Some(path)
+}
+
+/// The part of the objects that a queryset contains.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Reach {
+    All,
+    Some,
+    None,
 }
 
 /// What a queryset may contain, depending on the path that led to it.
@@ -345,17 +394,17 @@ struct Extent<'a> {
 impl<'a> View<'a> {
     fn extent(&self, scope: Scope<'a>, queryset: &'a Expr) -> Extent<'a> {
         let mut found = Extent::default();
-        let mut pending = vec![(queryset, scope, false)];
+        let mut pending = vec![(queryset, scope, Reach::All)];
         let mut seen = BTreeSet::new();
-        while let Some((expr, scope, is_narrowed)) = pending.pop() {
-            if !seen.insert((std::ptr::from_ref(expr), is_narrowed)) {
+        while let Some((expr, scope, reach)) = pending.pop() {
+            if !seen.insert((std::ptr::from_ref(expr), reach)) {
                 continue;
             }
             // Where the queryset starts.
             let mut start = |model: Option<String>| {
                 found.models.extend(model);
-                found.is_open |= !is_narrowed;
-                found.is_restricted |= is_narrowed;
+                found.is_open |= reach == Reach::All;
+                found.is_restricted |= reach == Reach::Some;
             };
             match expr {
                 Expr::Call(call) if is_super_queryset(call) => {
@@ -366,7 +415,7 @@ impl<'a> View<'a> {
                         Some(base) => {
                             found.inherited.push(base);
                             let values = self.program.returned(base).into_iter().flatten();
-                            pending.extend(values.map(|value| (value, base.scope(), is_narrowed)));
+                            pending.extend(values.map(|value| (value, base.scope(), reach)));
                         }
                         // The framework returns `self.queryset`.
                         None => {
@@ -375,7 +424,7 @@ impl<'a> View<'a> {
                         }
                     }
                 }
-                Expr::Call(call) => pending.push((&call.func, scope, is_narrowed)),
+                Expr::Call(call) => pending.push((&call.func, scope, reach)),
                 Expr::Attribute(attr) if is_manager(&attr.attr) => {
                     start(self.program.resolve(scope, &attr.value));
                 }
@@ -383,21 +432,25 @@ impl<'a> View<'a> {
                     start(self.attribute.clone());
                     found.has_class_condition |= self.is_attribute_restricted;
                 }
-                Expr::Attribute(attr) if attr.attr.as_str() == "none" => {}
                 Expr::Attribute(attr) => {
-                    let is_narrowed = is_narrowed || !keeps_extent(&attr.attr);
-                    pending.push((&attr.value, scope, is_narrowed));
+                    let reach = match attr.attr.as_str() {
+                        // It still tells the model.
+                        "none" => Reach::None,
+                        name if keeps_extent(name) => reach,
+                        _ => reach.max(Reach::Some),
+                    };
+                    pending.push((&attr.value, scope, reach));
                 }
                 Expr::If(cond) => {
                     let values = [&*cond.body, &*cond.orelse];
-                    pending.extend(values.map(|value| (value, scope, is_narrowed)));
+                    pending.extend(values.map(|value| (value, scope, reach)));
                 }
                 Expr::Name(name) => {
                     let values = self.program.reaching(scope, name);
-                    found.is_restricted |= values.is_empty();
-                    pending.extend(values.into_iter().map(|value| (value, scope, is_narrowed)));
+                    found.is_restricted |= values.is_empty() && reach != Reach::None;
+                    pending.extend(values.into_iter().map(|value| (value, scope, reach)));
                 }
-                _ => found.is_restricted = true,
+                _ => found.is_restricted |= reach != Reach::None,
             }
         }
         found
@@ -583,12 +636,15 @@ fn is_shortcut<'a>(program: &'a Program<'a>, scope: Scope<'a>, func: &'a Expr) -
 }
 
 /// `invoice.owner != request.user`, or a local name for the user.
-fn names_user(expr: &Expr) -> bool {
-    match expr {
+fn names_user<'a>(program: &'a Program<'a>, scope: Scope<'a>, test: &'a Expr) -> bool {
+    subexpressions(test).into_iter().any(|expr| match expr {
         Expr::Attribute(attr) => attr.attr.as_str().contains("user"),
-        Expr::Name(name) => name.id.as_str().contains("user"),
+        Expr::Name(name) => {
+            name.id.as_str().contains("user")
+                || path(program, scope, expr).is_some_and(|path| path.contains(".user"))
+        }
         _ => false,
-    }
+    })
 }
 
 /// A method that serves requests for one object, or `get_object` itself.
@@ -618,7 +674,7 @@ fn is_handler<'a>(program: &'a Program<'a>, function: &'a Function<'a>) -> bool 
 }
 
 /// Whether the method uses the queryset after all, or has a permission test of its own.
-fn is_restricted(program: &Program, function: &Function) -> bool {
+fn is_restricted<'a>(program: &'a Program<'a>, function: &'a Function<'a>) -> bool {
     let has_own_permissions = function.def.decorator_list.iter().any(|decorator| {
         let expr = &decorator.expression;
         subexpressions(expr).into_iter().any(|expr| match expr {
@@ -636,12 +692,12 @@ fn is_restricted(program: &Program, function: &Function) -> bool {
     let mut is_restricted = false;
     for_each_stmt(scope.body(), &mut |stmt| {
         if let Stmt::If(branch) = stmt {
-            is_restricted |= tests(branch).flat_map(subexpressions).any(names_user);
+            is_restricted |= tests(branch).any(|test| names_user(program, scope, test));
         }
     });
-    is_restricted |= expressions(scope.body()).into_iter().any(|expr| {
-        matches!(expr, Expr::If(cond) if subexpressions(&cond.test).into_iter().any(names_user))
-    });
+    is_restricted |= expressions(scope.body())
+        .into_iter()
+        .any(|expr| matches!(expr, Expr::If(cond) if names_user(program, scope, &cond.test)));
     is_restricted
         || calls(scope).into_iter().any(|call| {
             let name = match &*call.func {
@@ -717,8 +773,10 @@ fn looked_up<'a>(
         },
         value => url_part(value),
     };
-    let repeats_queryset =
-        part.is_some_and(|part| restriction.only_condition == Some((field, part)));
+    let keeps_class_condition = matches!(&*call.func, Expr::Attribute(method)
+        if dotted(&method.value).as_deref() == Some("self.queryset"));
+    let repeats_queryset = (keeps_class_condition || !restriction.has_class_condition)
+        && part.is_some_and(|part| restriction.only_condition == Some((field, part)));
     (is_alone
         && is_identifier
         && !repeats_queryset
