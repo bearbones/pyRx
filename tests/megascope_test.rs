@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use pyrx::diff::compute_semantic_diff;
 use pyrx::graph::ProgramIndex;
@@ -12,14 +13,13 @@ use pyrx::workspace::{SourceSelectionOptions, select_sources};
 use serde_json::{Map, Value, json};
 
 fn create_temp_workspace(name: &str) -> PathBuf {
+    // Tests run in parallel, and a clock can return the same time to two of them.
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
         "pyrex_test_{}_{}_{}",
         name,
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
+        NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
