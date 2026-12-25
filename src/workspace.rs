@@ -246,20 +246,15 @@ pub fn resolve_relative_import(
 pub fn select_sources(
     opts: &SourceSelectionOptions,
 ) -> Result<(WorkspaceConfig, Vec<SourceModule>), String> {
-    let start_dir = opts
-        .project_root
-        .clone()
-        .or_else(|| {
-            opts.sources
-                .first()
-                .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        })
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-
+    let working_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut ws = if let Some(explicit_root) = &opts.project_root {
         WorkspaceConfig::at_root(explicit_root)
+    } else if let Some(source) = opts.sources.first() {
+        let source_dir = working_dir.join(source.parent().unwrap_or(source));
+        let root = find_project_root(&source_dir).unwrap_or_else(|| package_parent(&source_dir));
+        WorkspaceConfig::at_root(&root)
     } else {
-        WorkspaceConfig::discover(&start_dir)
+        WorkspaceConfig::discover(&working_dir)
     };
 
     for ep in &opts.extra_entry_points {
@@ -334,11 +329,8 @@ pub fn select_sources(
 
     let mut modules_by_rel: BTreeMap<String, SourceModule> = BTreeMap::new();
     for path in raw_files {
-        let abs_path = if path.is_absolute() {
-            path
-        } else {
-            ws.project_root.join(path)
-        };
+        // Relative paths are relative to the working directory, not to the project root.
+        let abs_path = working_dir.join(path);
         let rel_path = ws.rel_path(&abs_path);
 
         if should_skip_path(&rel_path, &opts.skip_paths, &skip_glob) {
@@ -501,7 +493,14 @@ fn find_project_root(start: &Path) -> Option<PathBuf> {
         }
         cur = dir.parent();
     }
-    Some(canon)
+    None
+}
+
+/// The closest directory that is not inside a package, from which modules are imported.
+fn package_parent(dir: &Path) -> PathBuf {
+    let mut dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    while dir.join("__init__.py").is_file() && dir.pop() {}
+    dir
 }
 
 fn parse_pyproject_toml(content: &str, project_root: &Path, config: &mut WorkspaceConfig) {

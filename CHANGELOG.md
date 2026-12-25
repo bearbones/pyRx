@@ -4,6 +4,7 @@ All notable changes to `pyRx` (`pyrx`) will be documented in this file.
 
 ## Unreleased
 
+- Read a relative `--source` file from the working directory when the project root is elsewhere, and name a file in a package after the package when no project marker exists.
 - Add the opt-in check `unbounded-receive-buffer`: asyncio and Twisted protocols that keep received data without a limit.
 - Make the output of `megascope merge` independent of the order of its inputs.
 - Add the opt-in check `stalled-read-loop`: `while` loops that never end once their stream has no more data.
