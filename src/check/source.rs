@@ -1,6 +1,6 @@
 //! Syntax trees for checks that need expression-level facts the index does not store.
 use crate::graph::ProgramIndex;
-use crate::model::ParseOutcome;
+use crate::model::{ModuleShard, ParseOutcome};
 use crate::workspace::is_test_path;
 use rayon::prelude::*;
 use ruff_python_ast::{ExceptHandler, Expr, Stmt};
@@ -48,15 +48,23 @@ impl Sources {
         selected: impl Fn(&str) -> bool + Sync,
         relevant: impl Fn(&str) -> bool + Sync,
     ) -> Self {
+        let production = |shard: &ModuleShard| {
+            !is_test_path(&shard.file, &shard.module_name) && selected(&shard.file)
+        };
+        Self::load_shards(index, production, relevant)
+    }
+
+    /// Like `load`, but reads the modules that `selected` accepts, tests included.
+    pub fn load_shards(
+        index: &ProgramIndex,
+        selected: impl Fn(&ModuleShard) -> bool + Sync,
+        relevant: impl Fn(&str) -> bool + Sync,
+    ) -> Self {
         let root = Path::new(&index.meta.project_root);
         let loaded: Vec<_> = index
             .shards
             .par_iter()
-            .filter(|shard| {
-                shard.outcome == ParseOutcome::Indexed
-                    && !is_test_path(&shard.file, &shard.module_name)
-                    && selected(&shard.file)
-            })
+            .filter(|shard| shard.outcome == ParseOutcome::Indexed && selected(shard))
             .filter_map(|shard| {
                 let fail = |detail: String| Some(Err((shard.file.clone(), detail)));
                 let bytes = match std::fs::read(root.join(&shard.file)) {

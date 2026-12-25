@@ -34,6 +34,7 @@
 | Check | Default | Severity | Summary |
 | :--- | :---: | :---: | :--- |
 | [`blocking-in-async`](blocking-in-async.md) | `on` | `error` | `async def` coroutines that directly or transitively invoke blocking synchronous operations (`time.sleep`, `open`, `requests`, `subprocess.run`). |
+| [`awaitable-truth-test`](awaitable-truth-test.md) | `off` | `error` | Conditions that test the result of an `async def` call without awaiting it, so they never see the answer. |
 | [`stalled-read-loop`](stalled-read-loop.md) | `off` | `warning` | `while` loops over a file, socket or stream that never end once the stream has no more data. |
 | [`unbounded-receive-buffer`](unbounded-receive-buffer.md) | `off` | `warning` | asyncio and Twisted protocol callbacks that add received data to an attribute whose length nothing limits. |
 | [`lock-order-inversion`](lock-order-inversion.md) | `on` | `error` | Interprocedural lock acquisition cycles (`L1 -> L2` vs `L2 -> L1`) or `await` statements while holding a non-async `threading.Lock`. |

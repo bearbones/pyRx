@@ -8,6 +8,7 @@ All notable changes to `pyRx` (`pyrx`) will be documented in this file.
 - Add the opt-in check `unbounded-receive-buffer`: asyncio and Twisted protocols that keep received data without a limit.
 - Make the output of `megascope merge` independent of the order of its inputs.
 - Add the opt-in check `signing-key-fallback`: token, cookie and webhook signing keys that fall back to a string literal when an environment variable is unset.
+- Add the opt-in check `awaitable-truth-test`: conditions that test an unawaited coroutine, which is always true.
 - Add the opt-in check `stalled-read-loop`: `while` loops that never end once their stream has no more data.
 - Accept `match` as an identifier after a semicolon (`x = 1; match = 2`) instead of failing the module.
 - Remove automatic function consolidation; report semantic similarity as informational notes. The default failure threshold is now `warning`.

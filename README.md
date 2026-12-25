@@ -100,6 +100,7 @@ pyrx check --project . --baseline .pyrx-baseline.json --patch-file pr.diff
   - [`exception-contract-divergence`](docs/checks/exception-contract-divergence.md): Protocol/ABC method overrides with conflicting raise vs `None`-return contracts (including `file:line` of the base contract).
 - **Category D — Async, Concurrency & Resource Lifetimes**:
   - [`blocking-in-async`](docs/checks/blocking-in-async.md): `async def` coroutines transitively calling blocking I/O, `subprocess`, or `time.sleep`, with concrete non-blocking replacement examples.
+  - [`awaitable-truth-test`](docs/checks/awaitable-truth-test.md): Conditions on the result of an `async def` call that was never awaited, which is always true.
   - [`stalled-read-loop`](docs/checks/stalled-read-loop.md): `while` loops over a file or socket that never end once the input has no more data.
   - [`unbounded-receive-buffer`](docs/checks/unbounded-receive-buffer.md): `data_received` / `dataReceived` callbacks that add data to an attribute without a length limit.
   - [`lock-order-inversion`](docs/checks/lock-order-inversion.md): Interprocedural lock acquisition cycles (`L1 -> L2` vs `L2 -> L1`) or `await` while holding `threading.Lock`.

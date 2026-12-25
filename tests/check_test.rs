@@ -173,6 +173,11 @@ async def handle_request_async() -> int:
     sync_sleep_helper()
     return 42
 
+async def is_ready() -> bool:
+    if handle_request_async():
+        return True
+    return False
+
 def read_header(stream) -> bytes:
     data = b""
     while len(data) < 8:
