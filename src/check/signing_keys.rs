@@ -198,9 +198,8 @@ fn is_development(file: &str) -> bool {
                 | "conftest"
                 | "sandbox"
         ) || part.starts_with("test_")
-            || part.ends_with("_demo")
-            || part.ends_with("_example")
-    })
+    }) || file.ends_with("_demo.py")
+        || file.ends_with("_example.py")
 }
 
 /// Keys that `scope` gives to signing APIs, also in the class bodies inside it.
