@@ -80,6 +80,9 @@ fn every_form_of_the_lookup_is_recognized() {
         "self.queryset.get(pk=pk)",
         "get_object_or_404(self.queryset, pk=pk)",
         "Invoice.objects.get(pk=pk).metadata.get('name')",
+        "None\n        data = request.data\n        invoice = Invoice.objects.get(pk=data['id'])",
+        // The first use of the queryset has no other condition.
+        "Invoice.objects.filter(pk=pk)\n        first = invoice.first()\n        invoice.filter(owner=request.user).exists()",
         "Invoice.objects.get(pk=pk).lines.filter(paid=False)",
         "Invoice.objects.filter(pk=pk).first()",
         "Invoice.objects.get(id=request.data['invoice'])",
@@ -107,6 +110,7 @@ fn lookups_that_stay_restricted_are_not_reported() {
         // Not chosen by the client.
         "Invoice.objects.get(pk=DEFAULT)",
         "Invoice.objects.get(pk=request.user.invoice_id)",
+        "None\n        kwargs = {'pk': request.user.invoice_id}\n        invoice = Invoice.objects.get(pk=kwargs['pk'])",
         "None\n        pk = request.user.invoice_id\n        invoice = Invoice.objects.get(pk=pk)",
         "None\n        i = request.data['i']\n        i = request.user.invoice_id\n        invoice = Invoice.objects.get(pk=i)",
     ] {
@@ -120,6 +124,7 @@ fn a_permission_test_in_the_handler_counts() {
     for test in [
         "        self.check_object_permissions(request, invoice)\n",
         "        if invoice.owner != request.user:\n            raise PermissionDenied()\n",
+        "        user = request.user\n        if invoice.owner != user:\n            return Response(status=403)\n",
         "        if invoice.archived:\n            return None\n        elif invoice.owner != request.user:\n            raise PermissionDenied()\n",
     ] {
         let view = VIEW.replace(lookup, &format!("{lookup}{test}"));
@@ -236,6 +241,83 @@ class InvoiceViewSet",
 }
 
 #[test]
+fn a_restriction_from_a_base_of_the_project_is_kept() {
+    let base = "class InvoiceViewSet(viewsets.ModelViewSet):";
+    let own = "class Own(viewsets.ModelViewSet):
+    queryset = Invoice.objects.all()
+
+    def get_queryset(self):
+        return Invoice.objects.filter(owner=self.request.user)
+
+class InvoiceViewSet(Own):";
+    let returned = "return Invoice.objects.filter(owner=self.request.user)";
+    let view = |last: &str| VIEW.replace(returned, last).replace(base, own);
+    assert_eq!(
+        count(&view("return super().get_queryset().order_by('pk')")),
+        1
+    );
+    // The condition of the subclass is not the only one.
+    let account = "return super().get_queryset().filter(account_id=self.kwargs['account_id'])";
+    let view = view(account).replace(
+        LOOKUP,
+        "Invoice.objects.get(account_id=self.kwargs['account_id'])",
+    );
+    assert_eq!(count(&view), 1);
+}
+
+#[test]
+fn an_empty_class_queryset_gives_no_object() {
+    let view = VIEW
+        .replace(
+            "queryset = Invoice.objects.all()",
+            "queryset = Invoice.objects.none()",
+        )
+        .replace(LOOKUP, "self.queryset.get(pk=pk)");
+    assert_eq!(count(&view), 0);
+}
+
+#[test]
+fn methods_of_the_framework_hide_those_of_later_bases() {
+    let view = VIEW.replace(LOOKUP, "self.get_object()");
+    let code = format!(
+        "{view}
+class Retrieve:
+    def retrieve(self, request, pk=None):
+        return Invoice.objects.get(pk=pk)
+
+class Combined(InvoiceViewSet, Retrieve):
+    pass
+"
+    );
+    assert_eq!(count(&code), 0);
+    let first = code.replace("(InvoiceViewSet, Retrieve)", "(Retrieve, InvoiceViewSet)");
+    assert_eq!(count(&first), 1);
+}
+
+#[test]
+fn names_that_refer_to_each_other_do_not_hang_the_check() {
+    let view = format!(
+        "{VIEW}
+def make(qs):
+    previous = qs
+    qs = previous
+
+    class Inner(viewsets.ModelViewSet):
+        queryset = Invoice.objects.all()
+
+        def get_queryset(self):
+            return Invoice.objects.filter(owner=self.request.user)
+
+        def retrieve(self, request, pk=None):
+            return qs.get(pk=pk)
+
+    return Inner
+"
+    );
+    assert_eq!(count(&view), 1);
+}
+
+#[test]
 fn a_new_view_with_the_same_handler_changes_the_fingerprint() {
     let views = |count: usize| {
         let mut code = VIEW.to_string();
@@ -283,6 +365,11 @@ fn reads_that_do_not_select_objects_restrict_nobody() {
     let start = "    def get_queryset(self):\n";
     let log = "        log(self.request.user)\n        return self.queryset\n";
     assert_eq!(count(&VIEW.replace(start, &format!("{start}{log}"))), 1);
+    let options = "        log(self.request.user)
+        return Invoice.objects.filter(year=self.request.query_params['year'])
+";
+    let returned = "        return Invoice.objects.filter(owner=self.request.user)\n";
+    assert_eq!(count(&VIEW.replace(returned, options)), 0);
     let only = VIEW.replace(
         "        return Invoice.objects.filter(owner=self.request.user)\n",
         log,

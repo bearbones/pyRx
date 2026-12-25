@@ -12,8 +12,7 @@ use super::syntax::{
 use super::{CheckSeverity, Finding, compute_finding_fingerprint};
 use crate::graph::ProgramIndex;
 use crate::model::EdgeConfidence;
-use ruff_python_ast::{Expr, ExprCall, ExprName, Stmt};
-use ruff_text_size::Ranged;
+use ruff_python_ast::{Expr, ExprCall, Stmt};
 use std::collections::{BTreeMap, BTreeSet};
 
 const CHECK: &str = "drf-queryset-bypass";
@@ -60,20 +59,50 @@ pub(super) fn check(
     (findings.collect(), sources.unavailable)
 }
 
-/// Methods of a class, inherited ones included, that no nearer class overrides.
+/// Methods that Python finds in a class or its bases, if the project defines them.
 fn methods<'a>(program: &'a Program<'a>, ancestors: &[String]) -> Vec<&'a Function<'a>> {
     let mut found = BTreeMap::new();
     for class in ancestors {
+        for name in framework_handlers(class) {
+            found.entry(name).or_insert(None);
+        }
         let prefix = format!("{class}.");
         let functions = program.functions.range(prefix.clone()..);
         for (_, function) in functions.take_while(|(name, _)| name.starts_with(&prefix)) {
             if function.class.as_ref() == Some(class) {
                 let name = function.def.name.as_str();
-                found.entry(name).or_insert(function);
+                found.entry(name).or_insert(Some(function));
             }
         }
     }
-    found.into_values().collect()
+    found.into_values().flatten().collect()
+}
+
+/// Handlers that a class of the framework defines. They hide those of later bases.
+fn framework_handlers(class: &str) -> Vec<&'static str> {
+    if !is_generic_view(class) {
+        return Vec::new();
+    }
+    let name = class.rsplit('.').next().unwrap_or_default();
+    let mut found = vec!["get_object"];
+    match name {
+        "ModelViewSet" => found.extend(["retrieve", "update", "partial_update", "destroy"]),
+        "ReadOnlyModelViewSet" => found.push("retrieve"),
+        _ => {
+            for (part, handlers) in [
+                ("Retrieve", &["get"][..]),
+                ("List", &["get"]),
+                ("Create", &["post"]),
+                ("Update", &["put", "patch"]),
+                ("Destroy", &["delete"]),
+            ] {
+                if name.contains(part) {
+                    found.extend(handlers);
+                }
+            }
+        }
+    }
+    found
 }
 
 /// Views that offer `get_object()` and `get_queryset()`.
@@ -128,11 +157,13 @@ struct Restriction<'a> {
 
 impl<'a> Restriction<'a> {
     fn of(view: &View<'a>) -> Option<Self> {
-        let function = nearest(view.program, &view.ancestors, "get_queryset")?;
+        let function = nearest(view.program, &view.ancestors)?;
         let returned = view.program.returned(function).into_iter().flatten();
         let extents = returned.map(|value| view.extent(function.scope(), value));
         let extents = Vec::from_iter(extents);
-        if !selects_by_client(function, &extents) {
+        let mut functions = vec![function];
+        functions.extend(extents.iter().flat_map(|extent| &extent.inherited));
+        if !selects_by_client(&functions, &extents) {
             return None;
         }
         let models = extents.into_iter().flat_map(|extent| extent.models);
@@ -140,14 +171,17 @@ impl<'a> Restriction<'a> {
         (!models.is_empty()).then_some(Self {
             function,
             models,
-            only_condition: only_condition(function),
+            only_condition: only_condition(&functions),
         })
     }
 }
 
 /// The field of the only condition of a queryset and the part of the URL that it must have.
-fn only_condition<'a>(function: &'a Function<'a>) -> Option<(&'a str, &'a str)> {
-    let mut conditions = calls(function.scope()).into_iter().filter(|call| {
+fn only_condition<'a>(functions: &[&'a Function<'a>]) -> Option<(&'a str, &'a str)> {
+    let all = functions
+        .iter()
+        .flat_map(|function| calls(function.scope()));
+    let mut conditions = all.filter(|call| {
         matches!(&*call.func, Expr::Attribute(method)
             if matches!(method.attr.as_str(), "get" | "filter" | "exclude")
                 && !is_request_mapping(&method.value))
@@ -180,24 +214,32 @@ fn url_part(expr: &Expr) -> Option<&str> {
     string_literal(key).filter(|_| is_url)
 }
 
-/// The method that a lookup of `name` in these classes finds.
-fn nearest<'a>(
-    program: &'a Program<'a>,
-    classes: &[String],
-    name: &str,
-) -> Option<&'a Function<'a>> {
-    let mut methods = classes.iter().map(|class| format!("{class}.{name}"));
-    methods.find_map(|name| program.functions.get(&name))
+/// The `get_queryset` that Python finds in these classes, if the project defines it.
+fn nearest<'a>(program: &'a Program<'a>, classes: &[String]) -> Option<&'a Function<'a>> {
+    let mut classes = classes.iter().take_while(|class| !is_generic_view(class));
+    classes.find_map(|class| program.functions.get(&format!("{class}.get_queryset")))
 }
 
-/// Whether the function reads the URL or the request, other than the options that the
+/// Whether the functions read the URL or the request, other than the options that the
 /// client gives to search or page through the results. If some kinds of request get all
-/// objects, the handler may serve one of them, so the function does not count.
-fn selects_by_client(function: &Function, extents: &[Extent]) -> bool {
+/// objects, the handler may serve one of them, so the functions do not count.
+fn selects_by_client(functions: &[&Function], extents: &[Extent]) -> bool {
     let mut reads = 0;
     let mut options = 0;
     let mut depends_on_kind = false;
-    for expr in expressions(function.scope().body()) {
+    let mut unused = BTreeSet::new();
+    for function in functions {
+        // `log(self.request.user)` selects nothing.
+        for_each_stmt(function.scope().body(), &mut |stmt| {
+            if let Stmt::Expr(stmt) = stmt {
+                let parts = subexpressions(&stmt.value).into_iter();
+                unused.extend(parts.map(std::ptr::from_ref::<Expr>));
+            }
+        });
+    }
+    let all = functions.iter();
+    let all = all.flat_map(|function| expressions(function.scope().body()));
+    for expr in all.filter(|expr| !unused.contains(&std::ptr::from_ref::<Expr>(expr))) {
         match dotted(expr).as_deref() {
             Some("self.request" | "self.kwargs") => reads += 1,
             Some("self.request.query_params" | "self.request.GET") => options += 1,
@@ -216,16 +258,18 @@ fn selects_by_client(function: &Function, extents: &[Extent]) -> bool {
 
 /// What a queryset may contain, depending on the path that led to it.
 #[derive(Default)]
-struct Extent {
+struct Extent<'a> {
     models: BTreeSet<String>,
     /// All objects: `Model.objects.all().select_related(...)` or `self.queryset`.
     is_open: bool,
     /// Some of them, or something unknown.
     is_restricted: bool,
+    /// Methods of base classes that take part.
+    inherited: Vec<&'a Function<'a>>,
 }
 
 impl<'a> View<'a> {
-    fn extent(&self, scope: Scope<'a>, queryset: &'a Expr) -> Extent {
+    fn extent(&self, scope: Scope<'a>, queryset: &'a Expr) -> Extent<'a> {
         let mut found = Extent::default();
         let mut pending = vec![(queryset, scope, false)];
         let mut seen = BTreeSet::new();
@@ -244,8 +288,9 @@ impl<'a> View<'a> {
                     let class = scope.function.and_then(|function| function.class.as_ref());
                     let own = self.ancestors.iter().position(|name| Some(name) == class);
                     let bases = own.map_or(&[][..], |own| &self.ancestors[own + 1..]);
-                    match nearest(self.program, bases, "get_queryset") {
+                    match nearest(self.program, bases) {
                         Some(base) => {
+                            found.inherited.push(base);
                             let values = self.program.returned(base).into_iter().flatten();
                             pending.extend(values.map(|value| (value, base.scope(), is_narrowed)));
                         }
@@ -260,6 +305,7 @@ impl<'a> View<'a> {
                 Expr::Attribute(_) if dotted(expr).as_deref() == Some("self.queryset") => {
                     start(self.attribute.clone());
                 }
+                Expr::Attribute(attr) if attr.attr.as_str() == "none" => {}
                 Expr::Attribute(attr) => {
                     let is_narrowed = is_narrowed || !keeps_extent(&attr.attr);
                     pending.push((&attr.value, scope, is_narrowed));
@@ -269,7 +315,7 @@ impl<'a> View<'a> {
                     pending.extend(values.map(|value| (value, scope, is_narrowed)));
                 }
                 Expr::Name(name) => {
-                    let values = reaching(self.program, scope, name);
+                    let values = self.program.reaching(scope, name);
                     found.is_restricted |= values.is_empty();
                     pending.extend(values.into_iter().map(|value| (value, scope, is_narrowed)));
                 }
@@ -307,20 +353,6 @@ fn keeps_extent(method: &str) -> bool {
             | "defer"
             | "using"
     )
-}
-
-/// Values that `name` may have where it is read. Assignments later in a loop are left out.
-fn reaching<'a>(program: &'a Program<'a>, scope: Scope<'a>, name: &ExprName) -> Vec<&'a Expr> {
-    let Some((values, at)) = program.local_values(scope, name.id.as_str()) else {
-        return Vec::new();
-    };
-    let is_own = at.function.map(|f| &f.qname) == scope.function.map(|f| &f.qname);
-    let replaced = scope.function.and_then(|at| last_overwrite(at, name));
-    let reaches = |value: &&&Expr| {
-        value.end() <= name.start() && replaced.is_none_or(|stmt| value.start() >= stmt.start())
-    };
-    let values = values.iter().filter(|value| !is_own || reaches(value));
-    values.copied().collect()
 }
 
 fn is_manager(attribute: &str) -> bool {
@@ -416,7 +448,11 @@ fn refined<'a>(
         };
         // Only querysets take part: `get(pk=pk).data.get("name")` narrows nothing.
         let mut pending = vec![narrowed];
+        let mut seen = BTreeSet::new();
         while let Some(expr) = pending.pop() {
+            if !seen.insert(std::ptr::from_ref(expr)) {
+                continue;
+            }
             match expr {
                 Expr::Call(inner) => {
                     let Expr::Attribute(method) = &*inner.func else {
@@ -429,7 +465,20 @@ fn refined<'a>(
                     }
                 }
                 // Querysets are lazy: `found = Model.objects.filter(pk=pk)`.
-                Expr::Name(name) => pending.extend(reaching(program, scope, name)),
+                Expr::Name(name) => {
+                    let values = program.reaching(scope, name);
+                    // Another use of the queryset may fetch the object without the condition.
+                    let uses = expressions(scope.body()).into_iter().filter(|expr| {
+                        matches!(expr, Expr::Name(other) if other.id == name.id
+                        && other.ctx.is_load()
+                        && program.reaching(scope, other).iter().any(
+                            |value| values.iter().any(|own| std::ptr::eq(*own, *value))
+                        ))
+                    });
+                    if uses.count() == 1 {
+                        pending.extend(values);
+                    }
+                }
                 _ => {}
             }
         }
@@ -442,6 +491,15 @@ fn is_shortcut<'a>(program: &'a Program<'a>, scope: Scope<'a>, func: &'a Expr) -
         program.resolve(scope, func).as_deref(),
         Some("django.shortcuts.get_object_or_404" | "rest_framework.generics.get_object_or_404")
     )
+}
+
+/// `invoice.owner != request.user`, or a local name for the user.
+fn names_user(expr: &Expr) -> bool {
+    match expr {
+        Expr::Attribute(attr) => attr.attr.as_str().contains("user"),
+        Expr::Name(name) => name.id.as_str().contains("user"),
+        _ => false,
+    }
 }
 
 /// A method that serves requests for one object, or `get_object` itself.
@@ -494,7 +552,7 @@ fn is_restricted(program: &Program, function: &Function) -> bool {
             is_restricted |= std::iter::once(&*branch.test)
                 .chain(others)
                 .flat_map(subexpressions)
-                .any(|expr| matches!(expr, Expr::Attribute(attr) if attr.attr.as_str().contains("user")));
+                .any(names_user);
         }
     });
     is_restricted
@@ -565,7 +623,7 @@ fn looked_up<'a>(
     let is_identifier = matches!(field, "pk" | "id" | "uuid" | "slug") || field.ends_with("_id");
     let part = match &lookup.value {
         // A parameter of the handler has the name of its part of the URL.
-        Expr::Name(name) if reaching(program, scope, name).is_empty() => Some(name.id.as_str()),
+        Expr::Name(name) if program.reaching(scope, name).is_empty() => Some(name.id.as_str()),
         value => url_part(value),
     };
     let repeats_queryset =
@@ -597,16 +655,16 @@ fn is_request_value<'a>(program: &'a Program<'a>, scope: Scope<'a>, expr: &'a Ex
                 if is_param && replaced.is_none() && !matches!(id, "self" | "request") {
                     return true;
                 }
-                pending.extend(reaching(program, scope, name));
+                pending.extend(program.reaching(scope, name));
             }
             Expr::Subscript(item) => {
-                if is_request_mapping(&item.value) {
+                if maps_request(program, scope, &item.value) {
                     return true;
                 }
             }
             Expr::Call(call) => {
                 if matches!(&*call.func, Expr::Attribute(method)
-                    if method.attr.as_str() == "get" && is_request_mapping(&method.value))
+                    if method.attr.as_str() == "get" && maps_request(program, scope, &method.value))
                 {
                     return true;
                 }
@@ -617,6 +675,20 @@ fn is_request_value<'a>(program: &'a Program<'a>, scope: Scope<'a>, expr: &'a Ex
         }
     }
     false
+}
+
+/// The parts of the URL or the values that the client sent, also by a local name.
+fn maps_request<'a>(program: &'a Program<'a>, scope: Scope<'a>, expr: &'a Expr) -> bool {
+    let Expr::Name(name) = expr else {
+        return is_request_mapping(expr);
+    };
+    let variadic = scope.function.and_then(|f| f.def.parameters.kwarg.as_ref());
+    let is_variadic = variadic.is_some_and(|param| param.name.id == name.id)
+        && scope
+            .function
+            .is_some_and(|at| last_overwrite(at, name).is_none());
+    let values = program.reaching(scope, name);
+    is_variadic || values.into_iter().any(is_request_mapping)
 }
 
 fn is_request_mapping(expr: &Expr) -> bool {

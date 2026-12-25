@@ -267,6 +267,21 @@ impl<'a> Program<'a> {
         found
     }
 
+    /// Values that `name` may have where it is read. Assignments later in a loop are left
+    /// out.
+    pub fn reaching(&'a self, scope: Scope<'a>, name: &ExprName) -> Vec<&'a Expr> {
+        let Some((values, at)) = self.local_values(scope, name.id.as_str()) else {
+            return Vec::new();
+        };
+        let is_own = at.function.map(|f| &f.qname) == scope.function.map(|f| &f.qname);
+        let replaced = scope.function.and_then(|at| last_overwrite(at, name));
+        let reaches = |value: &&&Expr| {
+            value.end() <= name.start() && replaced.is_none_or(|stmt| value.start() >= stmt.start())
+        };
+        let values = values.iter().filter(|value| !is_own || reaches(value));
+        values.copied().collect()
+    }
+
     /// Every module body and function body.
     pub fn scopes(&'a self) -> impl Iterator<Item = Scope<'a>> {
         let modules = self.modules.iter().map(|module| Scope {
