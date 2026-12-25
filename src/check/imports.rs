@@ -28,6 +28,8 @@ pub fn check_import_side_effects(index: &ProgramIndex, severity: CheckSeverity) 
         }
     }
 
+    let loaded_by_others = modules_loaded_by_others(index);
+
     // 2. Check unguarded `<module>` calls that directly or transitively perform I/O, subprocesses, or thread spawning
     for mod_ent in &index.entities {
         if mod_ent.kind != EntityKind::Module {
@@ -59,6 +61,12 @@ pub fn check_import_side_effects(index: &ProgramIndex, severity: CheckSeverity) 
             if let Some((effect_kind, effect_callee, chain)) =
                 find_transitive_side_effect(top_edge, index)
             {
+                // A script may load its own `.env`; a module must not do it to its importers.
+                if effect_kind == IMPLICIT_DOTENV
+                    && !loaded_by_others.contains(mod_ent.module.as_str())
+                {
+                    continue;
+                }
                 let path_str = if chain.len() <= 1 {
                     effect_callee.clone()
                 } else {
@@ -84,6 +92,33 @@ pub fn check_import_side_effects(index: &ProgramIndex, severity: CheckSeverity) 
     }
 
     findings
+}
+
+/// Modules that run on behalf of other code: imported by a module that is not a test,
+/// or named by a configured entry point such as a console script.
+fn modules_loaded_by_others(index: &ProgramIndex) -> BTreeSet<String> {
+    let mut loaded = BTreeSet::new();
+    for import in &index.imports {
+        if import.is_type_checking
+            || crate::workspace::is_test_path(&import.file, &import.importer_module)
+        {
+            continue;
+        }
+        if let Some(symbol) = &import.imported_symbol {
+            loaded.insert(format!("{}.{symbol}", import.target_module));
+        }
+        if import.target_module != import.importer_module {
+            loaded.insert(import.target_module.clone());
+        }
+    }
+    for entry in &index.meta.configured_entry_points {
+        let module = entry.split(':').next().unwrap_or(entry);
+        loaded.insert(module.to_string());
+        if let Some((module, _)) = module.rsplit_once('.') {
+            loaded.insert(module.to_string());
+        }
+    }
+    loaded
 }
 
 fn find_transitive_side_effect(
@@ -132,6 +167,8 @@ fn find_transitive_side_effect(
     }
     None
 }
+
+const IMPLICIT_DOTENV: &str = "implicit_dotenv_load";
 
 fn classify_side_effect_call(
     callee: &str,
@@ -187,6 +224,15 @@ fn classify_side_effect_call(
         "threading.Thread" | "multiprocessing.Process" | "Thread.start" | "Process.start"
     ) {
         return Some("thread_or_process_spawn");
+    }
+    // Without a path or stream, python-dotenv searches upwards for a `.env` file.
+    if matches!(callee, "dotenv.load_dotenv" | "dotenv.main.load_dotenv")
+        && !arg_constants.iter().any(|(k, v)| {
+            matches!(k.as_str(), "0" | "1" | "dotenv_path" | "stream")
+                && v.as_deref() != Some("None")
+        })
+    {
+        return Some(IMPLICIT_DOTENV);
     }
     None
 }
