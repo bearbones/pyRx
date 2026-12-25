@@ -2,7 +2,7 @@
 
 `pyrx check` analyzes invariants across modules and across the whole-program call, import, MRO/Protocol, and control-flow graph. Every check produces deterministic `pyrxFingerprint/v1` finding hashes and can be emitted as text, JSON, or SARIF 2.1.0.
 
-## All 18 Checks
+## All Checks
 
 ### Category A — Anti-Sprawl & LLM Consolidation (`sprawl`)
 
@@ -46,6 +46,12 @@
 | [`import-side-effects`](import-side-effects.md) | `on` | `warning` | Module top-level (`<module>`) code that executes subprocesses, network I/O, or file writes at `import` time. |
 | [`import-cycle`](import-cycle.md) | `on` | `error` | Strongly connected components (SCCs) in the runtime import graph outside `if TYPE_CHECKING:`. |
 | [`heavy-import-leak`](heavy-import-leak.md) | `off` | `warning` | Lightweight modules transitively importing heavyweight packages (`torch`, `tensorflow`, `pandas`, etc.) at module load time instead of using Python 3.15 `lazy import` or function-local imports. |
+
+### Category F — Trust Boundaries (`security`)
+
+| Check | Default | Severity | Summary |
+| :--- | :---: | :---: | :--- |
+| [`signing-key-fallback`](signing-key-fallback.md) | `off` | `error` | Token, cookie and webhook signing keys that fall back to a string literal when an environment variable is unset. |
 
 ---
 

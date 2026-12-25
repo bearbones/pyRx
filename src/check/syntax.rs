@@ -8,6 +8,7 @@ use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{
     AnyNodeRef, ExceptHandler, Expr, ExprCall, Stmt, StmtClassDef, StmtFunctionDef,
 };
+use ruff_text_size::Ranged;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A module body or function body in which names are looked up.
@@ -15,6 +16,22 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) struct Scope<'a> {
     pub module: &'a Module,
     pub function: Option<&'a Function<'a>>,
+}
+
+impl<'a> Scope<'a> {
+    pub fn body(&self) -> &'a [Stmt] {
+        match self.function {
+            Some(function) => &function.def.body,
+            None => &self.module.body,
+        }
+    }
+
+    pub fn name(&self) -> String {
+        match self.function {
+            Some(function) => function.qname.clone(),
+            None => format!("{}.<module>", self.module.name),
+        }
+    }
 }
 
 pub(super) struct Function<'a> {
@@ -48,15 +65,48 @@ impl<'a> Function<'a> {
         }
     }
 
+    /// The argument expression that a call passes for each named parameter.
+    pub fn bind<'e>(&self, call: &'e ExprCall) -> Vec<(&'a str, &'e Expr)> {
+        self.bind_from(call, 0)
+    }
+
+    /// Like `bind`, for a call that passes this function's arguments after `skipped`
+    /// positional arguments of its own: `submit(function, argument)`.
+    pub fn bind_from<'e>(&self, call: &'e ExprCall, skipped: usize) -> Vec<(&'a str, &'e Expr)> {
+        let is_static = self.def.decorator_list.iter().any(|decorator| {
+            matches!(&decorator.expression, Expr::Name(name) if name.id.as_str() == "staticmethod")
+        });
+        let receiver = usize::from(self.class.is_some() && !is_static);
+        let def = self.def;
+        let params = &def.parameters;
+        let positional = params.posonlyargs.iter().chain(&params.args).skip(receiver);
+        let args = call.arguments.args.iter().skip(skipped);
+        let mut bound: Vec<_> = positional
+            .map(|param| param.parameter.name.as_str())
+            .zip(args.take_while(|arg| !arg.is_starred_expr()))
+            .collect();
+        for param in params.iter_non_variadic_params() {
+            let name = param.parameter.name.as_str();
+            bound.extend(keyword(call, name).map(|value| (name, value)));
+        }
+        bound
+    }
+
     /// Whether `name` is a parameter or local variable of this function.
     pub fn binds(&self, name: &str) -> bool {
         self.locals.contains_key(name)
     }
 }
 
+pub(super) struct Class<'a> {
+    pub def: &'a StmtClassDef,
+    pub module: &'a Module,
+}
+
 /// Definitions and names of the whole project, by qualified name.
 pub(super) struct Program<'a> {
     pub index: &'a ProgramIndex,
+    modules: &'a [Module],
     /// The first definition of each function, as in the index.
     pub functions: BTreeMap<String, Function<'a>>,
     /// Functions with more than one definition.
@@ -67,7 +117,7 @@ pub(super) struct Program<'a> {
     /// replaced by an assignment. They do not resolve.
     ambiguous: BTreeSet<String>,
     /// Class bodies, by qualified name. The first definition is kept.
-    pub classes: BTreeMap<String, &'a StmtClassDef>,
+    pub classes: BTreeMap<String, Class<'a>>,
     /// Names defined by `def` or `class` at module level.
     definitions: BTreeSet<String>,
     /// Module-level assignments.
@@ -78,6 +128,7 @@ impl<'a> Program<'a> {
     pub fn new(index: &'a ProgramIndex, sources: &'a Sources) -> Self {
         let mut program = Self {
             index,
+            modules: &sources.modules,
             functions: BTreeMap::new(),
             redefined: BTreeSet::new(),
             imports: BTreeMap::new(),
@@ -162,15 +213,66 @@ impl<'a> Program<'a> {
                 if class.is_none() && parent.is_none() {
                     self.definitions.insert(qname.clone());
                 }
-                self.classes.entry(qname).or_insert(def);
+                self.classes.entry(qname).or_insert(Class { def, module });
             }
             _ => {}
         });
     }
 
+    /// A class and its transitive bases, project and external, nearest first. Unlike
+    /// the free function, it also names bases written as `package.module.Class`.
+    pub fn ancestors(&'a self, class: &str) -> Vec<String> {
+        let mut found = vec![class.to_string()];
+        let mut next = 0;
+        while next < found.len() {
+            if let Some(Class { def, module }) = self.classes.get(&found[next]) {
+                let scope = Scope {
+                    module,
+                    function: None,
+                };
+                for base in def.bases() {
+                    // `Base[Parameter]`
+                    let base = match base {
+                        Expr::Subscript(item) => &item.value,
+                        other => other,
+                    };
+                    let base = self.resolve(scope, base);
+                    found.extend(base.filter(|base| !found.contains(base)));
+                }
+            }
+            next += 1;
+        }
+        found
+    }
+
+    /// Values returned by a function, `None` for a bare `return`.
+    pub fn returned(&self, function: &Function<'a>) -> Vec<Option<&'a Expr>> {
+        let mut found = Vec::new();
+        for_each_stmt(&function.def.body, &mut |stmt| {
+            if let Stmt::Return(ret) = stmt {
+                found.push(ret.value.as_deref());
+            }
+        });
+        found
+    }
+
+    /// Every module body and function body.
+    pub fn scopes(&'a self) -> impl Iterator<Item = Scope<'a>> {
+        let modules = self.modules.iter().map(|module| Scope {
+            module,
+            function: None,
+        });
+        modules.chain(self.functions.values().map(Function::scope))
+    }
+
     /// The project function or method that a call runs, if it can be named.
     pub fn callee(&'a self, scope: Scope<'a>, call: &ExprCall) -> Option<&'a Function<'a>> {
-        if let Expr::Attribute(method) = &*call.func {
+        self.function(scope, &call.func)
+    }
+
+    /// The project function, or method of `self`, that an expression names.
+    pub fn function(&'a self, scope: Scope<'a>, expr: &Expr) -> Option<&'a Function<'a>> {
+        if let Expr::Attribute(method) = expr {
             let on_self = matches!(&*method.value, Expr::Name(object)
                 if matches!(object.id.as_str(), "self" | "cls"));
             if on_self {
@@ -180,7 +282,57 @@ impl<'a> Program<'a> {
                     .find_map(|class| self.functions.get(&format!("{class}.{}", method.attr)));
             }
         }
-        self.functions.get(&self.resolve(scope, &call.func)?)
+        self.functions.get(&self.resolve(scope, expr)?)
+    }
+
+    /// The project function that a call runs, with its arguments. A call may also hand the
+    /// function to a thread: `await asyncio.to_thread(function, argument)`.
+    pub fn run_by(
+        &'a self,
+        scope: Scope<'a>,
+        call: &'a ExprCall,
+    ) -> Option<(&'a Function<'a>, Vec<(&'a str, &'a Expr)>)> {
+        if let Some(callee) = self.callee(scope, call) {
+            return Some((callee, callee.bind(call)));
+        }
+        let position = match self.resolve(scope, &call.func).as_deref() {
+            Some(
+                "asyncio.to_thread"
+                | "anyio.to_thread.run_sync"
+                | "starlette.concurrency.run_in_threadpool"
+                | "fastapi.concurrency.run_in_threadpool",
+            ) => 0,
+            _ => match &*call.func {
+                Expr::Attribute(method) if method.attr.as_str() == "submit" => 0,
+                Expr::Attribute(method) if method.attr.as_str() == "run_in_executor" => 1,
+                _ => return None,
+            },
+        };
+        let function = call.arguments.args.get(position)?;
+        let callee = self.function(scope, function)?;
+        Some((callee, callee.bind_from(call, position + 1)))
+    }
+
+    /// Values bound to `name` in the function scopes visible from `scope`.
+    /// `Some(empty)` means the name is a parameter or is bound in a way that has no
+    /// single value; `None` means the lookup continues at module level.
+    pub fn local_values(
+        &'a self,
+        scope: Scope<'a>,
+        name: &str,
+    ) -> Option<(&'a [&'a Expr], Scope<'a>)> {
+        let mut function = scope.function;
+        while let Some(current) = function {
+            let here = Scope {
+                module: current.module,
+                function: Some(current),
+            };
+            if let Some(values) = current.locals.get(name) {
+                return Some((values, here));
+            }
+            function = current.parent.as_ref().and_then(|p| self.functions.get(p));
+        }
+        None
     }
 
     /// Dotted name of `expr` with imports and re-exports followed. A name bound in an
@@ -392,25 +544,44 @@ fn local_bindings(def: &StmtFunctionDef) -> (BTreeMap<&str, Vec<&Expr>>, Assigne
     (locals, globals)
 }
 
+/// Every call evaluated by the statements of one scope, in source order.
+pub(super) fn calls<'a>(scope: Scope<'a>) -> Vec<&'a ExprCall> {
+    let mut calls: Vec<_> = expressions(scope.body())
+        .into_iter()
+        .filter_map(Expr::as_call_expr)
+        .collect();
+    calls.sort_by_key(|call| call.start());
+    calls
+}
+
+/// Collects expressions without entering nested functions or classes.
+struct Collect<'a>(Vec<&'a Expr>);
+impl<'a> Visitor<'a> for Collect<'a> {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        if !matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
+            walk_stmt(self, stmt);
+        }
+    }
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        self.0.push(expr);
+        walk_expr(self, expr);
+    }
+}
+
 /// Every expression evaluated by the statements of one scope, outermost first.
 /// Lambda bodies are included; nested functions and classes are not.
 pub(super) fn expressions(body: &[Stmt]) -> Vec<&Expr> {
-    struct Collect<'a>(Vec<&'a Expr>);
-    impl<'a> Visitor<'a> for Collect<'a> {
-        fn visit_stmt(&mut self, stmt: &'a Stmt) {
-            if !matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
-                walk_stmt(self, stmt);
-            }
-        }
-        fn visit_expr(&mut self, expr: &'a Expr) {
-            self.0.push(expr);
-            walk_expr(self, expr);
-        }
-    }
     let mut collect = Collect(Vec::new());
     for stmt in body {
         collect.visit_stmt(stmt);
     }
+    collect.0
+}
+
+/// `expr` and every expression inside it, outermost first.
+pub(super) fn subexpressions(expr: &Expr) -> Vec<&Expr> {
+    let mut collect = Collect(Vec::new());
+    collect.visit_expr(expr);
     collect.0
 }
 
@@ -560,4 +731,27 @@ pub(super) fn ancestors(index: &ProgramIndex, class: &str) -> Vec<String> {
         next += 1;
     }
     found
+}
+
+/// Positional argument `position`, or the keyword argument `keyword`.
+pub(super) fn argument<'a>(call: &'a ExprCall, position: usize, keyword: &str) -> Option<&'a Expr> {
+    let args = &call.arguments.args;
+    let positional = args
+        .get(position)
+        .filter(|_| !args[..=position].iter().any(Expr::is_starred_expr));
+    positional.or_else(|| self::keyword(call, keyword))
+}
+
+pub(super) fn keyword<'a>(call: &'a ExprCall, name: &str) -> Option<&'a Expr> {
+    let mut keywords = call.arguments.keywords.iter();
+    keywords
+        .find(|kw| kw.arg.as_ref().is_some_and(|arg| arg.as_str() == name))
+        .map(|kw| &kw.value)
+}
+
+pub(super) fn string_literal(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::StringLiteral(literal) => Some(literal.value.to_str()),
+        _ => None,
+    }
 }

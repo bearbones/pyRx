@@ -8,6 +8,7 @@ pub mod imports;
 pub mod reachability;
 mod read_loops;
 mod receive_buffers;
+mod signing_keys;
 mod source;
 pub mod sprawl;
 mod syntax;
@@ -218,6 +219,14 @@ pub const ALL_CHECKS: &[CheckDescriptor] = &[
         default_enabled: false,
         default_severity: CheckSeverity::Warning,
         description: "Entry points or lightweight modules that transitively import heavyweight packages at module load time",
+    },
+    // Category F: Trust Boundaries
+    CheckDescriptor {
+        name: "signing-key-fallback",
+        category: "security",
+        default_enabled: false,
+        default_severity: CheckSeverity::Error,
+        description: "Token and cookie signing keys that fall back to a string literal when an environment variable is unset",
     },
 ];
 
@@ -739,7 +748,7 @@ impl ResolvedCheckConfig {
             return Ok(());
         }
 
-        // Check category group name (`sprawl`, `reachability`, `exceptions`, `async`, `imports`)
+        // Check category group name (`sprawl`, `reachability`, `exceptions`, `async`, `imports`, `security`)
         let group_matches: Vec<&CheckDescriptor> =
             ALL_CHECKS.iter().filter(|c| c.category == name).collect();
         if !group_matches.is_empty() {
@@ -1122,6 +1131,14 @@ pub fn run_checks(
             sev,
             &cfg.heavy_modules,
         ));
+    }
+
+    // Category F: Trust Boundaries
+    if cfg.enabled_checks.contains("signing-key-fallback") {
+        let sev = cfg.severities["signing-key-fallback"];
+        let (findings, unavailable) = signing_keys::check(index, sev);
+        raw_findings.extend(findings);
+        check_failures.extend(unavailable);
     }
 
     // Sort deterministically by (file, line, column, check, fingerprint, message)

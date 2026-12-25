@@ -69,7 +69,7 @@ pyrx megascope diff --before old.pyrx --after new.pyrx --impact --pretty
 # Run all default checks
 pyrx check --project .
 
-# Run all 18 checks and emit SARIF 2.1.0
+# Run every check and emit SARIF 2.1.0
 pyrx check --project . --checks all --format sarif --output results.sarif
 
 # Control CI exit codes globally or per-check via .pyrx.toml
@@ -84,7 +84,7 @@ pyrx check --project . --write-baseline .pyrx-baseline.json
 pyrx check --project . --baseline .pyrx-baseline.json --patch-file pr.diff
 ```
 
-#### All 18 Checks Across 5 Categories ([Full Documentation Index](docs/checks/README.md))
+#### All Checks by Category ([Full Documentation Index](docs/checks/README.md))
 - **Category A — Anti-Sprawl & LLM Consolidation**:
   - [`semantic-clone`](docs/checks/semantic-clone.md): Informational similarity candidates across modules; matching skeletons do not establish equivalent behavior (`semantic-clone.min_statements = 5`).
   - [`schema-drift`](docs/checks/schema-drift.md): Parallel `@dataclass`, `TypedDict`, `NamedTuple`, or Pydantic `BaseModel` schemas with overlapping or conflicting field types.
@@ -108,6 +108,8 @@ pyrx check --project . --baseline .pyrx-baseline.json --patch-file pr.diff
   - [`import-side-effects`](docs/checks/import-side-effects.md): Module-top-level (`<module>`) subprocess, network, or file-write side effects executed at `import` time.
   - [`import-cycle`](docs/checks/import-cycle.md): Strongly connected components (SCCs) in the runtime import graph outside `if TYPE_CHECKING:`.
   - [`heavy-import-leak`](docs/checks/heavy-import-leak.md): Lightweight modules importing heavyweight packages (`torch`, `tensorflow`, `pandas`, etc.) at top level without Python 3.15 `lazy import`.
+- **Category F — Trust Boundaries**:
+  - [`signing-key-fallback`](docs/checks/signing-key-fallback.md): Token, cookie and webhook signing keys that fall back to a string literal when an environment variable is unset.
 
 #### Configuration (`.pyrx.toml` or `[tool.pyrx]` in `pyproject.toml`)
 

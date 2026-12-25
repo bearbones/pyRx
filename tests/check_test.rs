@@ -24,8 +24,8 @@ fn create_temp_workspace(name: &str) -> PathBuf {
     dir
 }
 
-fn build_all_18_checks_repo() -> PathBuf {
-    let root = create_temp_workspace("check_all_18");
+fn build_all_checks_repo() -> PathBuf {
+    let root = create_temp_workspace("check_all");
     fs::write(
         root.join("pyproject.toml"),
         r#"[project]
@@ -217,6 +217,20 @@ def ping_y() -> int:
     )
     .unwrap();
 
+    // signing-key-fallback
+    fs::write(
+        pkg.join("tokens.py"),
+        r#"import os
+import jwt
+
+SECRET = os.getenv("TOKEN_SECRET", "super_secret")
+
+def issue(user: str) -> str:
+    return jwt.encode({"sub": user}, SECRET, algorithm="HS256")
+"#,
+    )
+    .unwrap();
+
     // Entry point wiring everything together
     fs::write(
         pkg.join("entry.py"),
@@ -264,9 +278,8 @@ def test_helper() -> None:
 }
 
 #[test]
-fn test_all_18_checks_fire_accurately() {
-    assert_eq!(ALL_CHECKS.len(), 18);
-    let root = build_all_18_checks_repo();
+fn test_all_checks_fire_accurately() {
+    let root = build_all_checks_repo();
     let sel = SourceSelectionOptions {
         project_root: Some(root.clone()),
         ..Default::default()
@@ -431,7 +444,7 @@ def unsuppressed_unused() -> int:
 
 #[test]
 fn test_exception_contract_divergence_includes_base_contract_location() {
-    let root = build_all_18_checks_repo();
+    let root = build_all_checks_repo();
     let sel = SourceSelectionOptions {
         project_root: Some(root.clone()),
         ..Default::default()
@@ -825,7 +838,7 @@ fail = false
 }
 
 #[test]
-fn test_all_18_check_docs_exist() {
+fn test_all_check_docs_exist() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let docs_dir = manifest_dir.join("docs").join("checks");
     assert!(

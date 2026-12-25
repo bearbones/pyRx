@@ -294,7 +294,7 @@ fn guards(program: &Program, target: &Function) -> Vec<Guard> {
     }
     let scope = target.enclosing(program);
     let class = target.class.as_ref().and_then(|c| program.classes.get(c));
-    let in_class = class.map(|class| Bindings::of(&class.body));
+    let in_class = class.map(|class| Bindings::of(&class.def.body));
     let resolved: Vec<Option<String>> = decorators
         .iter()
         .map(|decorator| {
