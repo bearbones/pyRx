@@ -377,6 +377,9 @@ fn run_megascope_merge(args: &[String]) -> ExitCode {
         return ExitCode::UsageError;
     }
 
+    // The first input decides the project root and which of two conflicting modules is kept,
+    // so the result must not depend on the order of the arguments.
+    inputs.sort();
     let merged = match merge_snapshots(&inputs, project_root, &extra_eps) {
         Ok(m) => m,
         Err(e) => {
