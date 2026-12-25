@@ -96,15 +96,17 @@ fn find_transitive_side_effect(
     index: &ProgramIndex,
 ) -> Option<(&'static str, String, Vec<CallEdge>)> {
     let classify = |edge: &CallEdge| classify_side_effect_call(&edge.callee, &edge.arg_constants);
-    find_effect(top_edge, index, &classify, true)
+    find_effect(top_edge, index, &classify, &|_| true, true)
 }
 
 /// Nearest call that `classify` accepts among the calls `top_edge` leads to, with the
-/// path to it. `env_mutation` also accepts functions that change `os.environ`.
+/// path to it. Calls that `runs` rejects are not followed. `env_mutation` also accepts
+/// functions that change `os.environ`.
 pub(super) fn find_effect(
     top_edge: &CallEdge,
     index: &ProgramIndex,
     classify: &dyn Fn(&CallEdge) -> Option<&'static str>,
+    runs: &dyn Fn(&CallEdge) -> bool,
     env_mutation: bool,
 ) -> Option<(&'static str, String, Vec<CallEdge>)> {
     if let Some(kind) = classify(top_edge) {
@@ -133,7 +135,7 @@ pub(super) fn find_effect(
         }
 
         for edge in index.effective_callees(&cur) {
-            if edge.kind == CallEdgeKind::HigherOrderCallback {
+            if edge.kind == CallEdgeKind::HigherOrderCallback || !runs(&edge) {
                 continue;
             }
             let mut next_path = path.clone();

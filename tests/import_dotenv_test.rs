@@ -80,6 +80,8 @@ fn explicit_or_deferred_loading_is_accepted() {
         "def setup():\n    load_dotenv()",
         "if __name__ == '__main__':\n    load_dotenv()",
         "def setup():\n    if __name__ == '__main__':\n        load_dotenv()\n\nsetup()",
+        "def setup():\n    if __name__ == '__main__':\n        load()\n\ndef load():\n    load_dotenv()\n\nsetup()",
+        "async def setup():\n    load_dotenv()\n\nCORO = setup()",
         "def load_dotenv():\n    return None\n\nload_dotenv()",
     ] {
         let files = [IMPORTER, ("settings.py", &*settings(load))];
@@ -118,6 +120,16 @@ fn importing_a_submodule_loads_its_package() {
         ("pkg/other.py", "from .part import VALUE\n"),
     ];
     assert_eq!(reported(&relative), ["pkg/__init__.py"]);
+}
+
+#[test]
+fn a_package_does_not_load_itself() {
+    let source = settings("from .part import VALUE\nload_dotenv()");
+    let init = ("pkg/__init__.py", &*source);
+    let part = ("pkg/part.py", "VALUE = 1\n");
+    assert!(reported(&[init, part]).is_empty());
+    let importer = ("app.py", "from pkg.part import VALUE\n");
+    assert_eq!(reported(&[init, part, importer]), ["pkg/__init__.py"]);
 }
 
 #[test]

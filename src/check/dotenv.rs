@@ -12,6 +12,18 @@ pub(super) fn check(
     entry_points: &[String],
 ) -> Vec<Finding> {
     let loaded = loaded_by_others(index, entry_points);
+    let classify = |call: &CallEdge| searches_for_env_file(call).then_some("implicit_dotenv_load");
+    // Calling an async function without awaiting it does not run its body.
+    let runs = |call: &CallEdge| {
+        let callee = index.entity_by_qname.get(&call.callee);
+        let is_async = callee.is_some_and(|&id| {
+            matches!(
+                index.entities[id].kind,
+                EntityKind::AsyncFunction | EntityKind::AsyncMethod
+            )
+        });
+        runs_on_import(call, index) && (call.is_awaited || !is_async)
+    };
     let mut findings = Vec::new();
     for module in index
         .entities
@@ -28,15 +40,12 @@ pub(super) fn check(
             if matches!(
                 call.kind,
                 CallEdgeKind::Decorator | CallEdgeKind::HigherOrderCallback
-            ) || !runs_on_import(call, index)
+            ) || !runs(call)
             {
                 continue;
             }
-            let classify = |edge: &CallEdge| {
-                (runs_on_import(edge, index) && searches_for_env_file(edge))
-                    .then_some("implicit_dotenv_load")
-            };
-            let Some((kind, callee, chain)) = find_effect(call, index, &classify, false) else {
+            let Some((kind, callee, chain)) = find_effect(call, index, &classify, &runs, false)
+            else {
                 continue;
             };
             let path = if chain.len() <= 1 {
@@ -99,13 +108,12 @@ fn loaded_by_others<'a>(
 ) -> BTreeMap<String, Option<&'a ImportEdge>> {
     let mut loaded = BTreeMap::new();
     let mut add = |name: &str, import: Option<&'a ImportEdge>| {
-        let mut name = name;
-        while !loaded.contains_key(name) {
-            loaded.insert(name.to_string(), import);
-            let Some((package, _)) = name.rsplit_once('.') else {
-                break;
-            };
-            name = package;
+        let packages = std::iter::successors(Some(name), |name| Some(name.rsplit_once('.')?.0));
+        for name in packages {
+            // A package that imports its own parts does not load itself.
+            if import.is_none_or(|import| import.importer_module != name) {
+                loaded.entry(name.to_string()).or_insert(import);
+            }
         }
     };
     for import in &index.imports {
