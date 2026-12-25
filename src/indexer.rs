@@ -237,6 +237,10 @@ struct ScopeFrame {
     key_flow: KeyFlow,
     param_names: BTreeSet<String>,
     used_params: BTreeSet<String>,
+    /// Names a nested function binds itself, hiding enclosing parameters.
+    closure_locals: BTreeSet<String>,
+    /// Targets of the comprehensions being visited.
+    comprehension_names: Vec<String>,
     raises: Vec<RaiseSite>,
     broad_catches: Vec<CatchSiteInfo>,
     returned_resources: Vec<ResourceAllocSite>,
@@ -463,6 +467,8 @@ impl<'a> ModuleAstIndexer<'a> {
             key_flow: KeyFlow::default(),
             param_names: BTreeSet::new(),
             used_params: BTreeSet::new(),
+            closure_locals: BTreeSet::new(),
+            comprehension_names: Vec::new(),
             raises: Vec::new(),
             broad_catches: Vec::new(),
             returned_resources: Vec::new(),
@@ -1298,6 +1304,8 @@ impl<'a> ModuleAstIndexer<'a> {
             key_flow: KeyFlow::default(),
             param_names: BTreeSet::new(),
             used_params: BTreeSet::new(),
+            closure_locals: BTreeSet::new(),
+            comprehension_names: Vec::new(),
             raises: Vec::new(),
             broad_catches: Vec::new(),
             returned_resources: Vec::new(),
@@ -1614,6 +1622,11 @@ impl<'a> ModuleAstIndexer<'a> {
 
         // Pre-scan nested function definitions inside `func.body` so forward references between
         // sibling nested functions resolve cleanly.
+        let closure_locals = if self.scope_stack.iter().any(|s| !s.param_names.is_empty()) {
+            closure_locals(crate::names::Bindings::of(&func.body))
+        } else {
+            BTreeSet::new()
+        };
         let mut local_functions = BTreeMap::new();
         for stmt in &func.body {
             if let Stmt::FunctionDef(inner_f) = stmt {
@@ -1637,6 +1650,8 @@ impl<'a> ModuleAstIndexer<'a> {
             key_flow: KeyFlow::default(),
             param_names,
             used_params: BTreeSet::new(),
+            closure_locals,
+            comprehension_names: Vec::new(),
             raises: Vec::new(),
             broad_catches: Vec::new(),
             returned_resources: Vec::new(),
@@ -1656,12 +1671,6 @@ impl<'a> ModuleAstIndexer<'a> {
         self.guard_stack.truncate(asserted);
 
         let fn_frame = self.scope_stack.pop().unwrap();
-        // Propagate used outer parameters to enclosing function scopes (closures)
-        for u in &fn_frame.used_params {
-            if self.current_scope().param_names.contains(u) {
-                self.current_scope_mut().used_params.insert(u.clone());
-            }
-        }
         let is_stub = is_stub_function_body(&func.body);
         for p in &mut raw_params {
             p.used_in_body =
@@ -1873,11 +1882,14 @@ impl<'a> ModuleAstIndexer<'a> {
             }
             Expr::Name(n) => {
                 let id = n.id.as_str();
-                if self.current_scope().param_names.contains(id) {
-                    self.current_scope_mut().used_params.insert(id.to_string());
-                }
+                self.read_name(id);
             }
             Expr::Lambda(lam) => {
+                if let Some(params) = &lam.parameters {
+                    for param in params.iter_non_variadic_params() {
+                        param.default().into_iter().for_each(|d| self.visit_expr(d));
+                    }
+                }
                 let idx = self.current_scope().lambda_counter;
                 self.current_scope_mut().lambda_counter += 1;
                 let parent_qname = self.current_scope().qualified_name.clone();
@@ -1911,6 +1923,8 @@ impl<'a> ModuleAstIndexer<'a> {
                     key_flow: KeyFlow::default(),
                     param_names,
                     used_params: BTreeSet::new(),
+                    closure_locals: closure_locals(crate::names::Bindings::of_lambda(lam)),
+                    comprehension_names: Vec::new(),
                     raises: Vec::new(),
                     broad_catches: Vec::new(),
                     returned_resources: Vec::new(),
@@ -1922,11 +1936,6 @@ impl<'a> ModuleAstIndexer<'a> {
                 });
                 self.visit_expr(&lam.body);
                 let lam_frame = self.scope_stack.pop().unwrap();
-                for u in &lam_frame.used_params {
-                    if self.current_scope().param_names.contains(u) {
-                        self.current_scope_mut().used_params.insert(u.clone());
-                    }
-                }
                 self.entities.push(EntityNode {
                     usr: lam_usr,
                     qualified_name: lam_qname,
@@ -2042,27 +2051,27 @@ impl<'a> ModuleAstIndexer<'a> {
                 }
             }
             Expr::ListComp(c) => {
-                let branch = self.enter_generators(&c.generators);
+                let outer = self.enter_generators(&c.generators);
                 self.visit_expr(&c.elt);
-                self.current_scope_mut().key_flow.leave(branch);
+                self.leave_generators(outer);
             }
             Expr::SetComp(c) => {
-                let branch = self.enter_generators(&c.generators);
+                let outer = self.enter_generators(&c.generators);
                 self.visit_expr(&c.elt);
-                self.current_scope_mut().key_flow.leave(branch);
+                self.leave_generators(outer);
             }
             Expr::DictComp(c) => {
-                let branch = self.enter_generators(&c.generators);
+                let outer = self.enter_generators(&c.generators);
                 if let Some(k) = &c.key {
                     self.visit_expr(k);
                 }
                 self.visit_expr(&c.value);
-                self.current_scope_mut().key_flow.leave(branch);
+                self.leave_generators(outer);
             }
             Expr::Generator(c) => {
-                let branch = self.enter_generators(&c.generators);
+                let outer = self.enter_generators(&c.generators);
                 self.visit_expr(&c.elt);
-                self.current_scope_mut().key_flow.leave(branch);
+                self.leave_generators(outer);
             }
             Expr::Compare(cmp) => {
                 for op in &cmp.operands {
@@ -2680,18 +2689,44 @@ impl<'a> ModuleAstIndexer<'a> {
         self.current_scope_mut().key_flow.leave_operand(branch);
     }
 
+    /// Marks the parameter that a read of `id` refers to: the nearest enclosing one that no
+    /// inner binding hides.
+    fn read_name(&mut self, id: &str) {
+        let binding = self.scope_stack.iter_mut().rev().find(|scope| {
+            scope.comprehension_names.iter().any(|name| name == id)
+                || scope.param_names.contains(id)
+                || scope.closure_locals.contains(id)
+        });
+        if let Some(scope) = binding {
+            if scope.param_names.contains(id)
+                && !scope.comprehension_names.iter().any(|name| name == id)
+            {
+                scope.used_params.insert(id.to_string());
+            }
+        }
+    }
+
     /// Visits comprehension clauses; the caller visits the element and then leaves the branch.
-    fn enter_generators(&mut self, generators: &[Comprehension]) -> Branch {
+    fn enter_generators(&mut self, generators: &[Comprehension]) -> (Branch, usize) {
         let branch = self.current_scope().key_flow.enter();
+        let outer = self.current_scope().comprehension_names.len();
         for g in generators {
             self.visit_expr(&g.iter);
             self.rebind_target(&g.target);
+            let names = &mut self.current_scope_mut().comprehension_names;
+            add_target_names(&g.target, names);
             for if_e in &g.ifs {
                 self.visit_expr(if_e);
                 self.current_scope_mut().key_flow.assume(if_e, true);
             }
         }
-        branch
+        (branch, outer)
+    }
+
+    fn leave_generators(&mut self, (branch, outer): (Branch, usize)) {
+        let scope = self.current_scope_mut();
+        scope.key_flow.leave(branch);
+        scope.comprehension_names.truncate(outer);
     }
 
     fn visit_handled_suite(&mut self, body: &[Stmt], handles_key_error: bool) {
@@ -2802,6 +2837,28 @@ fn always_raises(func: &StmtFunctionDef) -> bool {
             })
     });
     annotated || straight_line
+}
+
+fn add_target_names(target: &Expr, names: &mut Vec<String>) {
+    match target {
+        Expr::Name(name) => names.push(name.id.to_string()),
+        Expr::Tuple(items) => items.iter().for_each(|item| add_target_names(item, names)),
+        Expr::List(items) => items.iter().for_each(|item| add_target_names(item, names)),
+        Expr::Starred(item) => add_target_names(&item.value, names),
+        _ => {}
+    }
+}
+
+/// Names a nested function binds or declares `global`, so that reading them does not
+/// read a parameter of an enclosing function.
+fn closure_locals(names: crate::names::Bindings) -> BTreeSet<String> {
+    names
+        .assigned
+        .union(&names.imported)
+        .chain(&names.globals)
+        .filter(|name| !names.nonlocals.contains(*name))
+        .map(|name| name.to_string())
+        .collect()
 }
 
 fn classify_guard(test: &Expr, cond_str: &str) -> GuardKind {
@@ -3048,7 +3105,7 @@ fn classify_known_raising_call(callee: &str, call: &ruff_python_ast::ExprCall) -
     None
 }
 
-fn is_route_or_cli_decorator(dec: &str) -> bool {
+pub(crate) fn is_route_or_cli_decorator(dec: &str) -> bool {
     let lower = dec.to_ascii_lowercase();
     lower.ends_with(".get")
         || lower.ends_with(".post")

@@ -16,6 +16,7 @@ All notable changes to `pyRx` (`pyrx`) will be documented in this file.
 - Reject stale/incomplete indexes and invalid Python output for explicit codemods.
 - `dict-contract-mismatch` no longer treats a key as required when short-circuit operands, early exits, comprehension filters, paired-key validation, or `KeyError` handlers establish that it is optional, and no longer accepts a guard that only partly establishes the key.
 - `import-side-effects` reports `dotenv.load_dotenv()` calls that search for a `.env` file while a module is being imported by other code.
+- Follow project decorators in exception analysis: `uncaught-exception-escape` and `exception-contract-divergence` no longer report exceptions that a decorator's wrapper handles. A parameter read only inside a nested function or lambda counts as used.
 - Add an executable acceptance corpus and a reproducible static depth profiler.
 
 ## [0.1.0] - 2026-10-19

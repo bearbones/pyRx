@@ -1,0 +1,563 @@
+//! Names and definitions of the whole project, resolved on its syntax trees.
+use super::source::{Module, Sources, suites};
+use crate::graph::ProgramIndex;
+use crate::names::Bindings;
+use crate::workspace::resolve_relative_import;
+use ruff_python_ast::visitor::source_order::{self, SourceOrderVisitor};
+use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
+use ruff_python_ast::{
+    AnyNodeRef, ExceptHandler, Expr, ExprCall, Stmt, StmtClassDef, StmtFunctionDef,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// A module body or function body in which names are looked up.
+#[derive(Clone, Copy)]
+pub(super) struct Scope<'a> {
+    pub module: &'a Module,
+    pub function: Option<&'a Function<'a>>,
+}
+
+pub(super) struct Function<'a> {
+    pub qname: String,
+    /// Qualified name of the class whose body defines this method.
+    pub class: Option<String>,
+    /// Qualified name of the function whose body defines this closure.
+    pub parent: Option<String>,
+    pub def: &'a StmtFunctionDef,
+    pub module: &'a Module,
+    /// Values assigned to each local name. A name that is bound without a single
+    /// value (loop target, unpacking, `with ... as`, parameter) has no entries.
+    locals: BTreeMap<&'a str, Vec<&'a Expr>>,
+    imports: Imports,
+}
+
+impl<'a> Function<'a> {
+    /// Scope of the function body.
+    pub fn scope(&'a self) -> Scope<'a> {
+        Scope {
+            module: self.module,
+            function: Some(self),
+        }
+    }
+
+    /// Scope in which the `def` statement runs, not counting a class body.
+    pub fn enclosing(&self, program: &'a Program<'a>) -> Scope<'a> {
+        Scope {
+            module: self.module,
+            function: self.parent.as_ref().and_then(|p| program.functions.get(p)),
+        }
+    }
+
+    /// Whether `name` is a parameter or local variable of this function.
+    pub fn binds(&self, name: &str) -> bool {
+        self.locals.contains_key(name)
+    }
+}
+
+/// Definitions and names of the whole project, by qualified name.
+pub(super) struct Program<'a> {
+    pub index: &'a ProgramIndex,
+    /// The first definition of each function, as in the index.
+    pub functions: BTreeMap<String, Function<'a>>,
+    /// Functions with more than one definition.
+    pub redefined: BTreeSet<String>,
+    /// Import bindings at module level, by module name.
+    imports: BTreeMap<&'a str, Imports>,
+    /// Module-level names bound in more than one way, such as a function that is later
+    /// replaced by an assignment. They do not resolve.
+    ambiguous: BTreeSet<String>,
+    /// Class bodies, by qualified name. The first definition is kept.
+    pub classes: BTreeMap<String, &'a StmtClassDef>,
+    /// Names defined by `def` or `class` at module level.
+    definitions: BTreeSet<String>,
+    /// Module-level assignments.
+    constants: BTreeMap<String, Vec<(&'a Expr, &'a Module)>>,
+}
+
+impl<'a> Program<'a> {
+    pub fn new(index: &'a ProgramIndex, sources: &'a Sources) -> Self {
+        let mut program = Self {
+            index,
+            functions: BTreeMap::new(),
+            redefined: BTreeSet::new(),
+            imports: BTreeMap::new(),
+            classes: BTreeMap::new(),
+            ambiguous: BTreeSet::new(),
+            definitions: BTreeSet::new(),
+            constants: BTreeMap::new(),
+        };
+        for module in &sources.modules {
+            let (imports, conflicting) = imports(module, &module.body);
+            let qualified = |name: &str| format!("{}.{name}", module.name);
+            program
+                .ambiguous
+                .extend(conflicting.iter().map(|name| qualified(name)));
+            program.imports.insert(&module.name, imports);
+            program.define(module, &module.body, &module.name, None, None);
+            for (name, value) in assignments(&module.body) {
+                program
+                    .constants
+                    .entry(format!("{}.{name}", module.name))
+                    .or_default()
+                    .push((value, module));
+            }
+        }
+        // A `None` placeholder for a missing import is not another definition.
+        let replaced = program.constants.iter().filter(|(name, values)| {
+            values
+                .iter()
+                .any(|(value, _)| !value.is_none_literal_expr())
+                && (program.definitions.contains(*name) || program.is_imported(name))
+        });
+        let replaced: Vec<_> = replaced.map(|(name, _)| name.clone()).collect();
+        let both = program.definitions.iter();
+        let both = both.filter(|name| program.is_imported(name)).cloned();
+        let both: Vec<_> = both.collect();
+        program.ambiguous.extend(replaced.into_iter().chain(both));
+        program
+    }
+
+    fn define(
+        &mut self,
+        module: &'a Module,
+        body: &'a [Stmt],
+        prefix: &str,
+        class: Option<&str>,
+        parent: Option<&str>,
+    ) {
+        for_each_stmt(body, &mut |stmt| match stmt {
+            Stmt::FunctionDef(def) => {
+                let qname = format!("{prefix}.{}", def.name.id);
+                self.define(module, &def.body, &qname, None, Some(&qname));
+                if class.is_none() && parent.is_none() {
+                    self.definitions.insert(qname.clone());
+                }
+                let (locals, globals) = local_bindings(def);
+                for (name, value) in globals {
+                    self.constants
+                        .entry(format!("{}.{name}", module.name))
+                        .or_default()
+                        .push((value, module));
+                }
+                if self.functions.contains_key(&qname) {
+                    self.redefined.insert(qname);
+                    return;
+                }
+                self.functions.insert(
+                    qname.clone(),
+                    Function {
+                        qname,
+                        class: class.map(str::to_string),
+                        parent: parent.map(str::to_string),
+                        def,
+                        module,
+                        locals,
+                        imports: imports(module, &def.body).0,
+                    },
+                );
+            }
+            Stmt::ClassDef(def) => {
+                let qname = format!("{prefix}.{}", def.name.id);
+                self.define(module, &def.body, &qname, Some(&qname), parent);
+                if class.is_none() && parent.is_none() {
+                    self.definitions.insert(qname.clone());
+                }
+                self.classes.entry(qname).or_insert(def);
+            }
+            _ => {}
+        });
+    }
+
+    /// The project function or method that a call runs, if it can be named.
+    pub fn callee(&'a self, scope: Scope<'a>, call: &ExprCall) -> Option<&'a Function<'a>> {
+        if let Expr::Attribute(method) = &*call.func {
+            let on_self = matches!(&*method.value, Expr::Name(object)
+                if matches!(object.id.as_str(), "self" | "cls"));
+            if on_self {
+                let class = scope.function?.class.as_ref()?;
+                return ancestors(self.index, class)
+                    .iter()
+                    .find_map(|class| self.functions.get(&format!("{class}.{}", method.attr)));
+            }
+        }
+        self.functions.get(&self.resolve(scope, &call.func)?)
+    }
+
+    /// Dotted name of `expr` with imports and re-exports followed. A name bound in an
+    /// enclosing function resolves only if its one binding is an import or a nested
+    /// function.
+    pub fn resolve(&'a self, scope: Scope<'a>, expr: &Expr) -> Option<String> {
+        match expr {
+            Expr::Name(name) => {
+                let id = name.id.as_str();
+                let mut function = scope.function;
+                while let Some(current) = function {
+                    if current.binds(id) {
+                        let nested = format!("{}.{id}", current.qname);
+                        let is_function = current.locals[id].is_empty()
+                            && self.functions.contains_key(&nested)
+                            && !self.redefined.contains(&nested)
+                            && !current.imports.contains_key(id);
+                        return is_function.then_some(nested);
+                    }
+                    if let Some(target) = current.imports.get(id) {
+                        return Some(self.canonical(target));
+                    }
+                    function = current.parent.as_ref().and_then(|p| self.functions.get(p));
+                }
+                let own = format!("{}.{id}", scope.module.name);
+                if !self.is_bound(&own) {
+                    return Some(id.to_string());
+                }
+                (!self.ambiguous.contains(&own)).then(|| self.canonical(&own))
+            }
+            Expr::Attribute(attr) => {
+                let base = self.resolve(scope, &attr.value)?;
+                Some(self.canonical(&format!("{base}.{}", attr.attr.id)))
+            }
+            _ => None,
+        }
+    }
+
+    fn is_imported(&self, name: &str) -> bool {
+        let Some((module, id)) = name.rsplit_once('.') else {
+            return false;
+        };
+        let names = self.imports.get(module);
+        names.is_some_and(|names| names.contains_key(id))
+    }
+
+    /// Whether a module-level name is defined, imported or assigned. Other bare
+    /// names are built in.
+    fn is_bound(&self, name: &str) -> bool {
+        let Some((module, id)) = name.rsplit_once('.') else {
+            return true;
+        };
+        self.definitions.contains(name)
+            || self.constants.contains_key(name)
+            || self
+                .imports
+                .get(module)
+                .is_none_or(|names| names.contains_key(id))
+    }
+
+    /// Values assigned to a module-level name, with the module of each assignment.
+    /// `None` if the name also has a definition.
+    pub fn constant(&self, name: &str) -> Option<&[(&'a Expr, &'a Module)]> {
+        if self.definitions.contains(name) {
+            return None;
+        }
+        self.constants.get(name).map(Vec::as_slice)
+    }
+
+    /// Whether `name` starts with the name of an analyzed module.
+    pub fn is_project_name(&self, name: &str) -> bool {
+        let dots = name.match_indices('.').map(|(at, _)| at);
+        dots.chain([name.len()])
+            .any(|end| self.imports.contains_key(&name[..end]))
+    }
+
+    /// Follow `from x import y` re-exports to the defining module.
+    pub fn canonical(&self, name: &str) -> String {
+        let mut current = name.to_string();
+        let mut seen = BTreeSet::new();
+        while !self.index.entity_by_qname.contains_key(&current) && seen.insert(current.clone()) {
+            let Some((module, symbol)) = current.rsplit_once('.') else {
+                break;
+            };
+            if self.ambiguous.contains(&current) || self.definitions.contains(&current) {
+                break;
+            }
+            match self.imports.get(module).and_then(|names| names.get(symbol)) {
+                Some(target) => current = target.clone(),
+                None => break,
+            }
+        }
+        current
+    }
+}
+
+/// Dotted import target by the name it is bound to.
+type Imports = BTreeMap<String, String>;
+
+/// Import bindings made by the statements of one scope, and the names that are bound
+/// to more than one target.
+fn imports(module: &Module, body: &[Stmt]) -> (Imports, BTreeSet<String>) {
+    let mut found = Imports::new();
+    let mut conflicting = BTreeSet::new();
+    let mut bind = |name: &str, target: String| {
+        let previous = found.insert(name.to_string(), target.clone());
+        if previous.is_some_and(|previous| previous != target) {
+            conflicting.insert(name.to_string());
+        }
+    };
+    for_each_stmt(body, &mut |stmt| match stmt {
+        Stmt::Import(import) => {
+            for alias in &import.names {
+                let target = alias.name.as_str();
+                // `import a.b` binds `a`, and `import a.b as c` binds the submodule.
+                let (name, target) = match &alias.asname {
+                    Some(name) => (name.as_str(), target),
+                    None => {
+                        let top = target.split('.').next().unwrap_or(target);
+                        (top, top)
+                    }
+                };
+                bind(name, target.to_string());
+            }
+        }
+        Stmt::ImportFrom(import) => {
+            let is_package_init =
+                module.file == "__init__.py" || module.file.ends_with("/__init__.py");
+            let suffix = import.module.as_ref().map(|name| name.as_str());
+            let from = if import.level > 0 {
+                resolve_relative_import(&module.name, is_package_init, import.level, suffix)
+            } else {
+                suffix.unwrap_or_default().to_string()
+            };
+            for alias in &import.names {
+                let symbol = alias.name.as_str();
+                let name = alias.asname.as_ref().map_or(symbol, |name| name.as_str());
+                let target = if from.is_empty() {
+                    symbol.to_string()
+                } else {
+                    format!("{from}.{symbol}")
+                };
+                bind(name, target);
+            }
+        }
+        _ => {}
+    });
+    (found, conflicting)
+}
+
+/// Visit statements of one scope in source order, without entering nested
+/// functions or classes. The definitions themselves are visited.
+pub(super) fn for_each_stmt<'a>(body: &'a [Stmt], visit: &mut dyn FnMut(&'a Stmt)) {
+    for stmt in body {
+        visit(stmt);
+        for nested in suites(stmt) {
+            for_each_stmt(nested, visit);
+        }
+    }
+}
+
+/// `name = value` bindings of one scope, including annotated and walrus forms.
+pub(super) fn assignments(body: &[Stmt]) -> Vec<(&str, &Expr)> {
+    let mut found = Vec::new();
+    for_each_stmt(body, &mut |stmt| match stmt {
+        Stmt::Assign(assign) => {
+            for target in &assign.targets {
+                if let Expr::Name(name) = target {
+                    found.push((name.id.as_str(), &*assign.value));
+                }
+            }
+        }
+        Stmt::AnnAssign(assign) => {
+            if let (Expr::Name(name), Some(value)) = (&*assign.target, &assign.value) {
+                found.push((name.id.as_str(), &**value));
+            }
+        }
+        _ => {}
+    });
+    for expr in expressions(body) {
+        if let Expr::Named(named) = expr {
+            if let Expr::Name(name) = &*named.target {
+                found.push((name.id.as_str(), &*named.value));
+            }
+        }
+    }
+    found
+}
+
+type Assigned<'a> = Vec<(&'a str, &'a Expr)>;
+
+/// Local bindings of a function, and the values it assigns to `global` names.
+fn local_bindings(def: &StmtFunctionDef) -> (BTreeMap<&str, Vec<&Expr>>, Assigned<'_>) {
+    let names = Bindings::of(&def.body);
+    let params = def.parameters.iter().map(|param| param.name().as_str());
+    let mut locals: BTreeMap<&str, Vec<&Expr>> = params
+        .chain(names.assigned)
+        .map(|name| (name, Vec::new()))
+        .collect();
+    let mut globals = Vec::new();
+    for (name, value) in assignments(&def.body) {
+        if names.globals.contains(name) {
+            globals.push((name, value));
+        } else {
+            locals.entry(name).or_default().push(value);
+        }
+    }
+    locals.retain(|name, _| !names.globals.contains(name) && !names.nonlocals.contains(name));
+    (locals, globals)
+}
+
+/// Every expression evaluated by the statements of one scope, outermost first.
+/// Lambda bodies are included; nested functions and classes are not.
+pub(super) fn expressions(body: &[Stmt]) -> Vec<&Expr> {
+    struct Collect<'a>(Vec<&'a Expr>);
+    impl<'a> Visitor<'a> for Collect<'a> {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            if !matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
+                walk_stmt(self, stmt);
+            }
+        }
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            self.0.push(expr);
+            walk_expr(self, expr);
+        }
+    }
+    let mut collect = Collect(Vec::new());
+    for stmt in body {
+        collect.visit_stmt(stmt);
+    }
+    collect.0
+}
+
+/// Whether `name` is read or written anywhere below `node`, nested scopes included.
+pub(super) fn mentions<'a>(node: impl Into<AnyNodeRef<'a>>, name: &str) -> bool {
+    struct Find<'n>(&'n str, bool);
+    impl<'a> SourceOrderVisitor<'a> for Find<'_> {
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            self.1 |= matches!(expr, Expr::Name(id) if id.id.as_str() == self.0);
+            source_order::walk_expr(self, expr);
+        }
+    }
+    // The visitor is shown the children of `node` only.
+    let node = node.into();
+    let is_name = matches!(node, AnyNodeRef::ExprName(id) if id.id.as_str() == name);
+    let mut find = Find(name, is_name);
+    node.visit_source_order(&mut find);
+    find.1
+}
+
+/// Whether a function attribute such as `__name__` gives no way to run the function.
+pub(super) fn is_metadata(attribute: &str) -> bool {
+    attribute.starts_with("__")
+        && !matches!(
+            attribute,
+            "__call__" | "__get__" | "__func__" | "__wrapped__"
+        )
+}
+
+/// Uses of a callable name inside one function.
+#[derive(Default)]
+pub(super) struct CallableUses<'a> {
+    pub calls: Vec<CallUse<'a>>,
+    /// The name is also read in a way that may let something else call it.
+    pub uses_otherwise: bool,
+}
+
+pub(super) struct CallUse<'a> {
+    pub awaited: bool,
+    /// `except` clauses of the `try` bodies around the call, innermost first.
+    pub handlers: Vec<&'a [ExceptHandler]>,
+}
+
+/// Find every use of `name` in a function body and the handlers active at each call.
+pub(super) fn calls_with_handlers<'a>(body: &'a [Stmt], name: &'a str) -> CallableUses<'a> {
+    struct Find<'a> {
+        name: &'a str,
+        active: Vec<&'a [ExceptHandler]>,
+        found: CallableUses<'a>,
+    }
+    impl<'a> Find<'a> {
+        fn call(&mut self, call: &'a ExprCall, awaited: bool) -> bool {
+            let Expr::Name(callee) = &*call.func else {
+                return false;
+            };
+            if callee.id.as_str() != self.name {
+                return false;
+            }
+            self.found.calls.push(CallUse {
+                awaited,
+                handlers: self.active.iter().rev().copied().collect(),
+            });
+            self.visit_arguments(&call.arguments);
+            true
+        }
+    }
+    impl<'a> Visitor<'a> for Find<'a> {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            match stmt {
+                Stmt::Try(s) => {
+                    self.active.push(&s.handlers);
+                    self.visit_body(&s.body);
+                    self.active.pop();
+                    for handler in &s.handlers {
+                        self.visit_except_handler(handler);
+                    }
+                    self.visit_body(&s.orelse);
+                    self.visit_body(&s.finalbody);
+                }
+                Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {
+                    // A nested definition may run the callable at any later time.
+                    self.found.uses_otherwise |= mentions(stmt, self.name);
+                }
+                _ => walk_stmt(self, stmt),
+            }
+        }
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            match expr {
+                Expr::Await(awaited) => {
+                    if let Expr::Call(call) = &*awaited.value {
+                        if self.call(call, true) {
+                            return;
+                        }
+                    }
+                    walk_expr(self, expr);
+                }
+                Expr::Call(call) if self.call(call, false) => {}
+                // Only the first iterable is evaluated before the generator is returned.
+                Expr::Generator(generator) => {
+                    let outer = generator.generators.first().map(|first| &first.iter);
+                    let inner = generator
+                        .generators
+                        .iter()
+                        .skip(1)
+                        .map(|clause| &clause.iter);
+                    let tests = generator.generators.iter().flat_map(|clause| &clause.ifs);
+                    let deferred = inner.chain(tests).chain([&*generator.elt]);
+                    self.found.uses_otherwise |=
+                        deferred.into_iter().any(|expr| mentions(expr, self.name));
+                    if let Some(outer) = outer {
+                        self.visit_expr(outer);
+                    }
+                }
+                // Reading metadata such as `fn.__name__` does not run it.
+                Expr::Attribute(attr) if attr.value.is_name_expr() && is_metadata(&attr.attr) => {}
+                Expr::Name(read) if read.id.as_str() == self.name => {
+                    self.found.uses_otherwise = true;
+                }
+                Expr::Lambda(_) => {
+                    self.found.uses_otherwise |= mentions(expr, self.name);
+                }
+                _ => walk_expr(self, expr),
+            }
+        }
+    }
+    let mut find = Find {
+        name,
+        active: Vec::new(),
+        found: CallableUses::default(),
+    };
+    find.visit_body(body);
+    find.found
+}
+
+/// A class and its transitive bases, project and external, nearest first.
+pub(super) fn ancestors(index: &ProgramIndex, class: &str) -> Vec<String> {
+    let mut found = vec![class.to_string()];
+    let mut next = 0;
+    while next < found.len() {
+        if let Some(&id) = index.entity_by_qname.get(&found[next]) {
+            for base in &index.entities[id].bases {
+                if !found.contains(base) {
+                    found.push(base.clone());
+                }
+            }
+        }
+        next += 1;
+    }
+    found
+}

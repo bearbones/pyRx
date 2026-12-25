@@ -8,6 +8,10 @@
 
 Traces interprocedural `raise` statements across the whole-program call graph and detects concrete exception types (excluding `SystemExit`, `KeyboardInterrupt`, and `AssertionError`) that can propagate all the way out of a non-test CLI, skill, or service entry point without an enclosing `try`/`except` handler along the call chain.
 
+A decorator defined in the project is followed when every value it returns is a closure that calls the decorated function, and it uses the function in no other way that could run it. If each such call sits in a `try` whose first matching handler handles it, the exception does not escape the decorated function. A handler that raises, directly or in a project function it calls, stops nothing. If the exception it raises instead leaves the decorated function, the original finding remains and names the class of the original `raise`, whatever handles the new exception further up. A wrapper that stores an exception and raises it later, as retry loops do, is not credited.
+
+Three cases still count as escapes: a guard placed above a route or CLI registration decorator, because the framework registers the bare function below it; a coroutine returned without `await`; and a generator function, whose body runs after the wrapper returns. Decorators from outside the project, class-based decorators, decorators that are themselves decorated, `contextlib.suppress`, and wrappers that pass the function to another helper are not modeled, so exceptions through them are reported.
+
 ## Example
 
 ```python
