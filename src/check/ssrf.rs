@@ -4,7 +4,7 @@
 //! request is then sent to the URL itself, the client performs its own lookup, and
 //! a DNS server under the attacker's control can answer differently.
 use super::evidence::EvidenceStep;
-use super::source::{Sources, dotted};
+use super::source::{Sources, dotted, suites};
 use super::syntax::{
     Function, Program, Scope, argument, calls, expressions, for_each_stmt, keyword, last_overwrite,
     string_literal,
@@ -101,15 +101,10 @@ pub(super) fn check(
     let program = Program::new(index, &sources);
     let summaries = Summaries::new(&program);
     let mut found = Vec::new();
-    let replaced = sources.modules.iter().any(|module| {
-        let in_module = program
-            .scopes()
-            .filter(|scope| scope.module.name == module.name);
-        in_module
-            .map(|scope| lookup_stores(&program, scope))
-            .sum::<usize>()
-            == 1
-    });
+    // A project with only one assignment never restores the resolver, so every later lookup
+    // passes through the replacement.
+    let stores = program.scopes().map(|scope| lookup_stores(&program, scope));
+    let replaced = stores.sum::<usize>() == 1;
     if !replaced {
         for function in program.functions.values() {
             found.extend(findings(&program, &summaries, function, severity));
@@ -118,8 +113,7 @@ pub(super) fn check(
     (found, sources.unavailable)
 }
 
-/// Number of assignments to `socket.getaddrinfo`. A module with only one never restores it,
-/// so every later lookup of the project passes through the replacement.
+/// Number of assignments to `socket.getaddrinfo`.
 fn lookup_stores<'a>(program: &'a Program<'a>, scope: Scope<'a>) -> usize {
     let assigned = expressions(scope.body()).into_iter();
     assigned
@@ -191,6 +185,7 @@ fn findings<'a>(
                 let checked = validation.link.call;
                 checked.start() != call.start()
                     && checked.end() <= call.end()
+                    && !is_exclusive(scope.body(), checked, call)
                     && !validation.hosts.is_disjoint(&requested)
             });
             if let Some(validation) = validation {
@@ -202,7 +197,6 @@ fn findings<'a>(
                 };
                 let requests = requests.entry(validation).or_default();
                 requests.push((link, request.sent));
-                break;
             }
         }
     }
@@ -255,6 +249,7 @@ impl<'a> Summaries<'a> {
         let mut classifies = BTreeSet::new();
         let mut callers: BTreeMap<&str, Vec<_>> = BTreeMap::new();
         let mut pins_lookup = BTreeSet::new();
+        let knows_addresses = modules_with_addresses(program);
         for (name, function) in &program.functions {
             let scope = function.scope();
             let mut tests_membership = false;
@@ -265,7 +260,10 @@ impl<'a> Summaries<'a> {
                         tests_membership |=
                             compare.ops.iter().any(|op| op.is_in() || op.is_not_in());
                     }
-                    Expr::Attribute(attr) if is_address_property(attr.attr.as_str()) => {
+                    Expr::Attribute(attr)
+                        if is_address_property(attr.attr.as_str())
+                            && knows_addresses.contains(scope.module.name.as_str()) =>
+                    {
                         classifies.insert(name.as_str());
                     }
                     Expr::Attribute(_) if is_lookup_store(program, scope, expr) => {
@@ -822,10 +820,19 @@ fn hosts<'a>(program: &'a Program<'a>, scope: Scope<'a>, expr: &'a Expr) -> BTre
                 let since = replaced.map(Ranged::start);
                 let identity = since.map_or(id.to_string(), |at| format!("{id}@{at:?}"));
                 if found.insert(identity) {
-                    let values = program.local_values(scope, id);
-                    let values = values.into_iter().flat_map(|(values, _)| values);
-                    pending
-                        .extend(values.filter(|value| since.is_none_or(|at| value.start() >= at)));
+                    let Some((values, at)) = program.local_values(scope, id) else {
+                        continue;
+                    };
+                    let own = function.filter(|function| {
+                        at.function.is_some_and(|at| at.qname == function.qname)
+                    });
+                    let is_past = |value: &Expr| {
+                        value.end() <= name.start()
+                            || own.is_none_or(|function| is_repeated(function, name))
+                    };
+                    pending.extend(values.iter().filter(|value| {
+                        since.is_none_or(|at| value.start() >= at) && is_past(value)
+                    }));
                 }
             }
             Expr::Attribute(attr) => {
@@ -843,7 +850,8 @@ fn hosts<'a>(program: &'a Program<'a>, scope: Scope<'a>, expr: &'a Expr) -> BTre
             Expr::If(cond) => pending.extend([&*cond.body, &*cond.orelse]),
             Expr::BoolOp(op) => pending.extend(&op.values),
             Expr::BinOp(op) if matches!(op.op, Operator::Add | Operator::Div) => {
-                pending.push(&op.left);
+                let is_scheme = matches!(string_literal(&op.left), Some("http://" | "https://"));
+                pending.push(if is_scheme { &op.right } else { &op.left });
             }
             // `data["url"]` is one value of the mapping; `parts[0]` is a part of the URL.
             Expr::Subscript(item) => match (dotted(&item.value), string_literal(&item.slice)) {
@@ -895,14 +903,7 @@ fn hosts<'a>(program: &'a Program<'a>, scope: Scope<'a>, expr: &'a Expr) -> BTre
                 } else if keeps_host(function) || keeps_host(name) || function == "str" {
                     pending.extend(first);
                 } else if let Expr::Attribute(method) = &*call.func {
-                    // `url.replace(host, address)` may insert the checked address.
-                    let keeps_text = match name {
-                        "strip" | "rstrip" | "lstrip" | "lower" | "split" | "rsplit" | "encode"
-                        | "decode" | "removesuffix" | "partition" | "geturl" => true,
-                        "replace" => first.is_some_and(Expr::is_string_literal_expr),
-                        _ => false,
-                    };
-                    if keeps_text {
+                    if keeps_text(name, first) {
                         pending.push(&method.value);
                     }
                 }
@@ -913,15 +914,86 @@ fn hosts<'a>(program: &'a Program<'a>, scope: Scope<'a>, expr: &'a Expr) -> BTre
     found
 }
 
-/// Parameters that some `return` hands back, perhaps reassigned.
+/// Whether a string method keeps the host of a URL. `url.replace(host, address)` may insert
+/// the checked address.
+fn keeps_text(method: &str, first: Option<&Expr>) -> bool {
+    match method {
+        "strip" | "rstrip" | "lstrip" | "lower" | "split" | "rsplit" | "encode" | "decode"
+        | "removesuffix" | "partition" | "geturl" => true,
+        "replace" => first.is_some_and(Expr::is_string_literal_expr),
+        _ => false,
+    }
+}
+
+/// Parameters that some `return` hands back with the same host.
 fn returned_params<'a>(function: &Function<'a>) -> BTreeSet<&'a str> {
     let mut returned = BTreeSet::new();
     for_each_stmt(&function.def.body, &mut |stmt| {
-        if let Stmt::Return(ret) = stmt {
-            if let Some(Expr::Name(name)) = ret.value.as_deref() {
-                returned.extend(parameters(function).find(|param| *param == name.id.as_str()));
-            }
+        let Stmt::Return(ret) = stmt else { return };
+        let Some(Expr::Name(name)) = ret.value.as_deref() else {
+            return;
+        };
+        let changes_host = match last_overwrite(function, name) {
+            Some(Stmt::Assign(assign)) => match &*assign.value {
+                Expr::Call(call) => matches!(&*call.func, Expr::Attribute(method)
+                    if !keeps_text(method.attr.as_str(), call.arguments.args.first())),
+                _ => false,
+            },
+            _ => false,
+        };
+        if !changes_host {
+            returned.extend(parameters(function).find(|param| *param == name.id.as_str()));
         }
     });
     returned
+}
+
+/// Whether a loop of the function may run `node` again.
+fn is_repeated(function: &Function, node: &impl Ranged) -> bool {
+    let mut found = false;
+    for_each_stmt(&function.def.body, &mut |stmt| {
+        found |= matches!(stmt, Stmt::For(_) | Stmt::While(_))
+            && stmt.range().contains_range(node.range());
+    });
+    found
+}
+
+/// Whether no execution reaches `after` once it has reached `before`: they are in different
+/// branches, or the branch of `before` ends the function.
+fn is_exclusive(body: &[Stmt], before: &ExprCall, after: &ExprCall) -> bool {
+    let holds = |suite: &[Stmt], call: &ExprCall| {
+        suite
+            .iter()
+            .any(|stmt| stmt.range().contains_range(call.range()))
+    };
+    let mut found = false;
+    for_each_stmt(body, &mut |stmt| {
+        if matches!(stmt, Stmt::If(_) | Stmt::Match(_)) {
+            let suites = suites(stmt);
+            let own = suites.iter().find(|suite| holds(suite, before));
+            found |= own.is_some_and(|own| {
+                let leaves = matches!(own.last(), Some(Stmt::Return(_) | Stmt::Raise(_)));
+                !holds(own, after) && (leaves || suites.iter().any(|suite| holds(suite, after)))
+            });
+        }
+    });
+    found
+}
+
+/// Modules that import `ipaddress`. Elsewhere, `is_private` may belong to a repository.
+fn modules_with_addresses<'a>(program: &'a Program<'a>) -> BTreeSet<&'a str> {
+    let mut found = BTreeSet::new();
+    for scope in program.scopes() {
+        for_each_stmt(scope.body(), &mut |stmt| {
+            let imports = match stmt {
+                Stmt::Import(import) => import.names.iter().any(|name| &*name.name == "ipaddress"),
+                Stmt::ImportFrom(import) => import.module.as_deref() == Some("ipaddress"),
+                _ => false,
+            };
+            if imports {
+                found.insert(scope.module.name.as_str());
+            }
+        });
+    }
+    found
 }

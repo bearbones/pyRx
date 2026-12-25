@@ -364,6 +364,11 @@ from clients import SESSION, PINNED
 def lookup(url):
     return socket.gethostbyname(parse(url).hostname)
 
+def pinned(url):
+    check_url(url)
+    url = url.replace(parse(url).hostname, lookup(url))
+    return url
+
 def checked(policy, url):
     check_url(url)
     return url
@@ -441,6 +446,21 @@ fn requests_are_matched_to_the_check_that_precedes_them() {
             0,
         ),
         ("requests.get(checked(other, url=url))", 1),
+        ("check_url(url)\nurl = other\nrequests.get(url)", 0),
+        (
+            "if data:\n    check_url(url)\n    return\nrequests.get(url)",
+            0,
+        ),
+        (
+            "if data:\n    check_url(url)\nelse:\n    requests.get(url)",
+            0,
+        ),
+        ("if data:\n    check_url(url)\nrequests.get(url)", 1),
+        (
+            "host = parse(url).hostname\ncheck_url(url)\nrequests.get('https://' + host)",
+            1,
+        ),
+        ("requests.get(pinned(url))", 0),
         (
             "if ipaddress.ip_address(lookup(url)).is_private:\n    raise ValueError()\nrequests.get(url)",
             1,
@@ -590,4 +610,21 @@ def internal(session):
         "    session.mount('https://', PinnedAdapter())\n    return session.get(url)",
     );
     assert_eq!(with_guard(&mounted).len(), 0);
+}
+
+#[test]
+fn a_property_of_another_object_does_not_check_the_address() {
+    let source = "
+import socket
+import requests
+
+def fetch(url, repo):
+    socket.gethostbyname(url)
+    if repo.is_private:
+        return None
+    return requests.get(url)
+";
+    assert_eq!(findings(&[("fetch.py", source)]).len(), 0);
+    let with_addresses = source.replace("import socket", "import ipaddress\nimport socket");
+    assert_eq!(findings(&[("fetch.py", &with_addresses)]).len(), 1);
 }
