@@ -4,6 +4,7 @@ use pyrx::{
     check::{Finding, ResolvedCheckConfig, run_checks},
     workspace::SourceSelectionOptions,
 };
+use std::collections::BTreeSet;
 use std::fs;
 
 fn findings(files: &[(&str, &str)]) -> Vec<Finding> {
@@ -301,6 +302,24 @@ fn an_early_return_protects_its_own_function() {
     assert_eq!(count(&JWT.replace("def issue(user):\n", guard)), 0);
     let elsewhere = format!("{JWT}{}", guard.replace("issue", "other"));
     assert_eq!(count(&elsewhere), 1);
+    let signs = guard.replace(
+        "return None",
+        "return jwt.encode({}, SECRET, algorithm='HS256')",
+    );
+    assert_eq!(count(&JWT.replace("def issue(user):\n", &signs)), 1);
+}
+
+#[test]
+fn an_awaited_function_is_followed() {
+    let source = "
+import os
+import jwt
+async def key():
+    return os.getenv('K', 'text')
+async def issue(user):
+    return jwt.encode({'sub': user}, await key(), algorithm='HS256')
+";
+    assert_eq!(count(source), 1);
 }
 
 #[test]
@@ -312,6 +331,8 @@ fn a_comparison_in_another_module_must_name_the_same_key() {
         "from app import SECRET as KEY\nif KEY == 'super_secret':\n    raise RuntimeError()\n",
     ] {
         assert_eq!(findings(&[("app.py", JWT), ("main.py", main)]).len(), 0);
+        let example = [("app.py", JWT), ("examples/main.py", main)];
+        assert_eq!(findings(&example).len(), 1);
     }
 }
 
@@ -482,6 +503,17 @@ fn variables_that_share_a_default_are_reported_together() {
     let message = &found[0].message;
     assert!(message.contains("When 'A' and 'B' are unset"), "{message}");
     assert!(!message.contains("other place"), "{message}");
+    let source = "
+import os
+import jwt
+A = os.getenv('A')
+B = os.getenv('B')
+def issue(user):
+    return jwt.encode({'sub': user}, A or B or 'text')
+";
+    let found = findings(&[("app.py", source)]);
+    let lines = BTreeSet::from_iter(found[0].evidence.iter().map(|step| step.line));
+    assert_eq!(lines, BTreeSet::from([4, 5, 7]));
 }
 
 #[test]

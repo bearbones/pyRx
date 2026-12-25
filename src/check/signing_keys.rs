@@ -9,7 +9,7 @@ use super::{CheckSeverity, Finding};
 use crate::graph::ProgramIndex;
 use crate::model::EdgeConfidence;
 use ruff_python_ast::{CmpOp, Expr, ExprCall, Stmt};
-use ruff_text_size::{Ranged, TextRange};
+use ruff_text_size::{Ranged, TextRange, TextSize};
 use std::collections::{BTreeMap, BTreeSet};
 
 const CHECK: &str = "signing-key-fallback";
@@ -66,7 +66,7 @@ fn findings<'a>(program: &'a Program<'a>, severity: CheckSeverity) -> Vec<Findin
         for key in signing_keys(program, scope) {
             for fallback in fallbacks(program, key.value) {
                 let file = &fallback.scope.module.file;
-                if is_development(file) || rejected.refuses(program, &fallback) {
+                if is_development(file) || rejected.refuses(program, &key, &fallback) {
                     continue;
                 }
                 let (line, column) = fallback.scope.module.position(fallback.at);
@@ -81,14 +81,18 @@ fn findings<'a>(program: &'a Program<'a>, severity: CheckSeverity) -> Vec<Findin
                     let step = (step.file.clone(), step.line, step.column);
                     step != use_position && step != position
                 });
-                let path = steps.chain([given.clone()]).collect();
+                let steps = Vec::from_iter(steps);
                 let report = found.entry(position).or_insert_with(|| Report {
                     owner: fallback.scope.name(),
                     variables: BTreeSet::new(),
                     uses: BTreeMap::new(),
                 });
                 report.variables.insert(fallback.variable);
-                report.uses.entry(use_position).or_insert(path);
+                let path = report.uses.entry(use_position);
+                let path = path.or_insert_with(|| vec![given]);
+                // The use stays last. Several variables can lead to it.
+                let last = path.len() - 1;
+                path.splice(last..last, steps);
             }
         }
     }
@@ -649,6 +653,7 @@ fn sources<'a>(program: &'a Program<'a>, scope: Scope<'a>, expr: &'a Expr) -> Or
     let values = match expr {
         Expr::If(cond) => vec![(&*cond.body, scope), (&*cond.orelse, scope)],
         Expr::Call(call) => return called(program, scope, expr, call),
+        Expr::Await(awaited) => vec![(&*awaited.value, scope)],
         Expr::Name(_) => named_values(program, scope, expr),
         Expr::Attribute(attr) => {
             let values = named_values(program, scope, expr);
@@ -917,8 +922,9 @@ fn settings_variable(program: &Program, classes: &[String], field: &str, value: 
 /// `if SECRET == "changeme": raise ...`: each literal with the name compared to it.
 struct Rejected<'a> {
     comparisons: BTreeSet<(&'a str, String)>,
-    /// Functions that return early instead. This protects only the code after it.
-    returns: BTreeSet<(&'a str, &'a str, String)>,
+    /// Functions that return early instead, with the end of the `if`. This protects only
+    /// the code after it.
+    returns: BTreeSet<(&'a str, &'a str, String, TextSize)>,
 }
 
 impl<'a> Rejected<'a> {
@@ -927,7 +933,7 @@ impl<'a> Rejected<'a> {
         let mut returns = BTreeSet::new();
         // Names passed to each parameter.
         let mut arguments: BTreeMap<(&str, &str), BTreeSet<String>> = BTreeMap::new();
-        for scope in program.scopes() {
+        for scope in program.scopes().filter(|s| !is_development(&s.module.file)) {
             for call in calls(scope) {
                 let Some((callee, bound)) = program.run_by(scope, call) else {
                     continue;
@@ -938,7 +944,7 @@ impl<'a> Rejected<'a> {
                 }
             }
         }
-        for scope in program.scopes() {
+        for scope in program.scopes().filter(|s| !is_development(&s.module.file)) {
             for_each_stmt(scope.body(), &mut |stmt| {
                 let Stmt::If(branch) = stmt else { return };
                 let others = branch.elif_else_clauses.iter();
@@ -974,7 +980,9 @@ impl<'a> Rejected<'a> {
                                 (scope.function, suite.last())
                             {
                                 let names = identity(program, scope, key);
-                                returns.extend(names.map(|name| (&*function.qname, literal, name)));
+                                returns.extend(
+                                    names.map(|name| (&*function.qname, literal, name, stmt.end())),
+                                );
                             }
                         }
                     }
@@ -989,7 +997,7 @@ impl<'a> Rejected<'a> {
 
     /// Whether a comparison of the variable, or of a name on the way from the default to
     /// the signing API, refuses the default.
-    fn refuses(&self, program: &'a Program<'a>, fallback: &Fallback<'a>) -> bool {
+    fn refuses(&self, program: &'a Program<'a>, key: &Key<'a>, fallback: &Fallback<'a>) -> bool {
         let mut names = vec![format!(".{}", fallback.variable)];
         for (expr, scope) in &fallback.steps {
             names.extend(identity(program, *scope, expr));
@@ -998,16 +1006,17 @@ impl<'a> Rejected<'a> {
             let targets = assigned.iter().filter(|(_, value)| value == expr);
             names.extend(targets.map(|(name, _)| owned_by(*scope, name)));
         }
-        let functions = fallback
-            .steps
-            .iter()
-            .filter_map(|(_, scope)| scope.function);
-        let functions = BTreeSet::from_iter(functions.map(|function| &*function.qname));
+        // Expressions evaluated after an early return.
+        let later = fallback.steps.iter().chain([&key.given]);
+        let returned = self.returns.iter().filter(|(function, literal, _, end)| {
+            *literal == fallback.literal
+                && later.clone().any(|(expr, scope)| {
+                    scope.function.is_some_and(|at| at.qname == *function) && *end <= expr.start()
+                })
+        });
+        let returned = BTreeSet::from_iter(returned.map(|(_, _, name, _)| name));
         names.into_iter().any(|name| {
-            functions.iter().any(|function| {
-                self.returns
-                    .contains(&(*function, fallback.literal, name.clone()))
-            }) || self.comparisons.contains(&(fallback.literal, name))
+            returned.contains(&name) || self.comparisons.contains(&(fallback.literal, name))
         })
     }
 }
