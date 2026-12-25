@@ -19,6 +19,11 @@ pub(super) struct Module {
 }
 
 impl Module {
+    /// Source text of a node.
+    pub fn text(&self, node: &impl Ranged) -> &str {
+        &self.text[node.range()]
+    }
+
     /// One-based line and column of a node.
     pub fn position(&self, node: &impl Ranged) -> (u32, u32) {
         let at = self.lines.line_column(node.start(), &self.text);

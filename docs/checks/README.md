@@ -12,6 +12,7 @@
 | [`schema-drift`](schema-drift.md) | `on` | `warning` | Parallel `@dataclass`, `TypedDict`, `NamedTuple`, or Pydantic `BaseModel` schemas across modules with overlapping or conflicting field types. |
 | [`dict-contract-mismatch`](dict-contract-mismatch.md) | `on` | `error` | Producer dict literal keys disagree with consumer subscript accesses (`d["k"]`) across module boundaries. |
 | [`uncentralized-env-access`](uncentralized-env-access.md) | `on` | `warning` | Scattered `os.environ` / `os.getenv` reads outside configuration modules, or conflicting defaults/casts across files *(legacy alias: `env-sprawl`)*. |
+| [`unescaped-query-join`](unescaped-query-join.md) | `off` | `warning` | `key=value` pairs joined with `&` around values that are not escaped, so one value can add or change pairs. |
 
 ### Category B — Whole-Program Reachability & Dead Subgraphs (`reachability`)
 

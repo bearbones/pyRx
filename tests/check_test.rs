@@ -68,6 +68,9 @@ def normalize_slug(raw_input: str) -> str:
 def build_user_payload(uid: int) -> dict:
     timeout = os.getenv("API_TIMEOUT", "30")
     return {"user_id": uid, "status": "active", "timeout": timeout}
+
+def build_query(pairs: dict) -> str:
+    return "&".join(f"{key}={value}" for key, value in pairs.items())
 "#,
     )
     .unwrap();

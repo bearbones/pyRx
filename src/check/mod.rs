@@ -7,6 +7,7 @@ pub mod exceptions;
 mod image_limit;
 mod impact;
 pub mod imports;
+mod query_join;
 pub mod reachability;
 mod read_loops;
 mod receive_buffers;
@@ -121,6 +122,13 @@ pub const ALL_CHECKS: &[CheckDescriptor] = &[
         default_enabled: true,
         default_severity: CheckSeverity::Warning,
         description: "Scattered os.environ/os.getenv reads across non-config modules or inconsistent defaults/types",
+    },
+    CheckDescriptor {
+        name: "unescaped-query-join",
+        category: "sprawl",
+        default_enabled: false,
+        default_severity: CheckSeverity::Warning,
+        description: "key=value pairs joined with '&' around values that are not escaped",
     },
     // Category B: Whole-Program Reachability & Dead Subgraph Checks
     CheckDescriptor {
@@ -1050,6 +1058,13 @@ pub fn run_checks(
             sev,
             &cfg.config_modules,
         ));
+    }
+
+    if cfg.enabled_checks.contains("unescaped-query-join") {
+        let sev = cfg.severities["unescaped-query-join"];
+        let (findings, unavailable) = query_join::check(index, sev);
+        raw_findings.extend(findings);
+        check_failures.extend(unavailable);
     }
 
     // Category B: Reachability & Dead Subgraphs
