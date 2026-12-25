@@ -295,6 +295,17 @@ impl<'a> Program<'a> {
         if let Some(callee) = self.callee(scope, call) {
             return Some((callee, callee.bind(call)));
         }
+        let (function, given) = self.handed_to_thread(scope, call)?;
+        let callee = self.function(scope, function)?;
+        Some((callee, callee.bind_from(call, given)))
+    }
+
+    /// The function that a call hands to a thread, and the position of its first argument.
+    pub fn handed_to_thread(
+        &'a self,
+        scope: Scope<'a>,
+        call: &'a ExprCall,
+    ) -> Option<(&'a Expr, usize)> {
         let position = match self.resolve(scope, &call.func).as_deref() {
             Some(
                 "asyncio.to_thread"
@@ -308,9 +319,7 @@ impl<'a> Program<'a> {
                 _ => return None,
             },
         };
-        let function = call.arguments.args.get(position)?;
-        let callee = self.function(scope, function)?;
-        Some((callee, callee.bind_from(call, position + 1)))
+        Some((call.arguments.args.get(position)?, position + 1))
     }
 
     /// Values bound to `name` in the function scopes visible from `scope`.

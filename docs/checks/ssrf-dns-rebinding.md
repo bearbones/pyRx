@@ -8,7 +8,7 @@
 
 Reports a URL whose host is resolved and checked, and that is then given to an HTTP client that resolves the host again. The check rejects private addresses to prevent server-side request forgery, but it covers only the answer of the first lookup. Whoever controls the DNS records of the host can return a public address to the check and `127.0.0.1` or a cloud metadata address to the client (DNS rebinding).
 
-A function counts as a check when a parameter reaches `getaddrinfo` or `gethostbyname` and the function, or one that it calls, also classifies an address: it reads `is_private`, `is_global` or a similar `ipaddress` property, or tests membership in a list of networks. The check and the request may both be made through helpers in other modules, and through `asyncio.to_thread` or an executor.
+A function counts as a check when a parameter reaches `getaddrinfo` or `gethostbyname` and the function, or one that it calls, also classifies an address: it reads `is_private`, `is_global` or a similar `ipaddress` property, or tests membership in a list of networks. The check may also be written in the function that sends the request. The check and the request may both be made through helpers in other modules, and through `asyncio.to_thread` or an executor.
 
 Clients that look names up themselves:
 
@@ -52,7 +52,7 @@ With `requests`, mount an adapter that connects to the checked address; with `ht
 - A client that cannot be traced to its constructor, and a check made in a different function than the request, such as a middleware.
 - Redirects. A client that follows them can reach a private address without DNS rebinding.
 
-Each check of a URL is reported once, at the first request that follows it, with the other requests as evidence. A project that restricts the host by name after the address check, or runs where the network blocks private addresses, is still reported.
+Each check of a URL is reported once, at the first request that follows it. The evidence lists the calls that lead to the lookup and to each request. A project that restricts the host by name after the address check, or runs where the network blocks private addresses, is still reported.
 
 The check reads the sources again and verifies them against the index, as
 [`stalled-read-loop`](stalled-read-loop.md) does: files that changed are reported as

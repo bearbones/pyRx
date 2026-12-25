@@ -63,7 +63,7 @@ def fetch(url):
     assert!(found[0].message.contains("requests.get()"));
     assert!(found[0].message.contains("'guard.check_url'"));
     let lines: Vec<_> = found[0].evidence.iter().map(|step| step.line).collect();
-    assert_eq!(lines, [6, 7]);
+    assert_eq!(lines, [6, 11, 7]);
 }
 
 #[test]
@@ -81,7 +81,7 @@ def fetch(url, internal):
 ",
     );
     assert_eq!(found.len(), 1);
-    assert_eq!(found[0].evidence.len(), 3);
+    assert_eq!(found[0].evidence.len(), 4);
     assert!(found[0].message.contains("as does 1 later request"));
 }
 
@@ -344,4 +344,174 @@ def install():
     assert_eq!(with_guard(source).len(), 1);
     assert_eq!(with_guard(&format!("{source}{permanent}")).len(), 0);
     assert_eq!(with_guard(&format!("{source}{temporary}")).len(), 1);
+}
+
+/// Findings in the body of `fetch(url, other, data)`.
+fn in_fetch(body: &str) -> usize {
+    let body = body.replace('\n', "\n    ");
+    let source = format!(
+        "
+import asyncio
+import socket
+import ipaddress
+import requests
+from urllib.parse import urlparse as parse
+from guard import check_url
+from clients import SESSION, PINNED
+
+async def fetch(url, other, data):
+    {body}
+"
+    );
+    let clients = "
+import requests
+from pinning import Adapter
+SESSION = requests.Session()
+PINNED = requests.Session()
+PINNED.mount('https://', Adapter())
+";
+    let files = [
+        ("guard.py", GUARD),
+        ("clients.py", clients),
+        ("app.py", &source),
+    ];
+    findings(&files).len()
+}
+
+#[test]
+fn a_check_inside_the_requesting_function_counts() {
+    let check = "address = socket.gethostbyname(parse(url).hostname)
+if ipaddress.ip_address(address).is_private:
+    raise ValueError()
+";
+    for (request, expected) in [
+        ("requests.get(url)", 1),
+        ("requests.get(other)", 0),
+        ("requests.get(url.replace(parse(url).hostname, address))", 0),
+        ("requests.get(f'https://{address}/')", 0),
+    ] {
+        assert_eq!(
+            in_fetch(&format!("{check}{request}")),
+            expected,
+            "{request}"
+        );
+    }
+}
+
+#[test]
+fn requests_are_matched_to_the_check_that_precedes_them() {
+    for (body, expected) in [
+        ("requests.get(url)\ncheck_url(url)", 0),
+        ("check_url(url)\nrequests.get(url)\nrequests.get(url)", 1),
+        (
+            "check_url(url)\nrequests.get(url)\ncheck_url(url)\nrequests.get(url)",
+            2,
+        ),
+        ("check_url(data['url'])\nrequests.get(data['url'])", 1),
+        ("check_url(data['url'])\nrequests.get(data['backup'])", 0),
+        (
+            "check_url(url)\nawait asyncio.to_thread(requests.get, url)",
+            1,
+        ),
+        ("check_url(url)\nSESSION.get(url)", 1),
+        ("check_url(url)\nPINNED.get(url)", 0),
+        ("check_url(url)\nSESSION.get(url, proxies=data)", 0),
+    ] {
+        assert_eq!(in_fetch(body), expected, "{body}");
+    }
+}
+
+#[test]
+fn a_helper_is_reported_for_the_parameter_it_does_not_check() {
+    let source = "
+import requests
+from guard import check_url
+
+def helper(x, y):
+    check_url(y)
+    requests.get(x)
+
+def pair(x, y):
+    requests.get(x)
+    requests.get(y)
+
+def one(url, other):
+    check_url(url)
+    helper(url, other)
+
+def two(url, other):
+    check_url(url)
+    pair(other, url)
+";
+    let found = with_guard(source);
+    let lines = Vec::from_iter(found.iter().map(|finding| finding.line));
+    assert_eq!(lines, [15, 19]);
+}
+
+#[test]
+fn evidence_follows_the_calls_to_the_lookup_and_the_request() {
+    let source = "
+import requests
+from guard import check_url
+
+def validate(url):
+    check_url(url)
+
+def send(url):
+    return requests.get(url)
+
+def fetch(url):
+    validate(url)
+    return send(url)
+";
+    let found = with_guard(source);
+    let steps = found[0].evidence.iter();
+    let steps = Vec::from_iter(steps.map(|step| (step.file.as_str(), step.line)));
+    let expected = [
+        ("app.py", 12),
+        ("app.py", 6),
+        ("guard.py", 11),
+        ("app.py", 13),
+        ("app.py", 9),
+    ];
+    assert_eq!(steps, expected);
+}
+
+#[test]
+fn a_method_of_another_object_is_not_the_resolver() {
+    let source = "
+import requests
+from guard import check_url
+
+def stub(loop):
+    loop.getaddrinfo = None
+
+def fetch(url):
+    check_url(url)
+    return requests.get(url)
+";
+    assert_eq!(with_guard(source).len(), 1);
+}
+
+#[test]
+fn a_helper_may_do_only_the_lookup() {
+    let source = "
+import ipaddress
+import socket
+import requests
+
+def addresses(host):
+    return socket.gethostbyname_ex(host)[2]
+
+def validate(host):
+    if any(ipaddress.ip_address(a).is_private for a in addresses(host)):
+        raise ValueError()
+
+def fetch(host):
+    validate(host)
+    return requests.get(f'https://{host}/')
+";
+    let found = findings(&[("app.py", source)]);
+    let lines = found[0].evidence.iter().map(|step| step.line);
+    assert_eq!(Vec::from_iter(lines), [14, 10, 7, 15]);
 }

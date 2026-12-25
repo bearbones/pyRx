@@ -5,18 +5,74 @@
 //! a DNS server under the attacker's control can answer differently.
 use super::evidence::EvidenceStep;
 use super::source::{Sources, dotted};
-use super::syntax::{Function, Program, Scope, argument, expressions, for_each_stmt, keyword};
+use super::syntax::{
+    Function, Program, Scope, argument, calls, expressions, for_each_stmt, keyword, string_literal,
+};
 use super::{CheckSeverity, Finding};
 use crate::graph::ProgramIndex;
 use crate::model::EdgeConfidence;
-use ruff_python_ast::{Expr, ExprCall, InterpolatedStringElement, Operator, Stmt};
+use ruff_python_ast::{Expr, ExprCall, ExprName, InterpolatedStringElement, Operator, Stmt};
 use ruff_text_size::Ranged;
 use std::collections::{BTreeMap, BTreeSet};
 
 const CHECK: &str = "ssrf-dns-rebinding";
 
-/// Parameters by function that reach some operation.
-type Params<'a> = BTreeMap<&'a str, BTreeSet<&'a str>>;
+/// Parameters by function that reach some operation, each with the call that takes it
+/// there.
+type Params<'a> = BTreeMap<&'a str, BTreeMap<&'a str, Link<'a>>>;
+
+struct Link<'a> {
+    call: &'a ExprCall,
+    scope: Scope<'a>,
+    /// Name of the operation, or of the project function that leads to it.
+    callee: String,
+    /// The function and parameter that lead to the operation.
+    next: Option<(&'a str, &'a str)>,
+}
+
+impl Link<'_> {
+    fn step(&self, confidence: EdgeConfidence) -> EvidenceStep {
+        let (line, column) = self.scope.module.position(self.call);
+        EvidenceStep {
+            caller: self.scope.name(),
+            callee: self.callee.clone(),
+            file: self.scope.module.file.clone(),
+            line,
+            column,
+            confidence,
+        }
+    }
+}
+
+/// Calls from a parameter to the operation that it reaches.
+fn path<'a>(
+    params: &Params<'a>,
+    mut next: Option<(&'a str, &'a str)>,
+    confidence: EdgeConfidence,
+) -> Vec<EvidenceStep> {
+    let mut steps = Vec::new();
+    // Each link was recorded after the one that it leads to, so the path ends.
+    while let Some((function, param)) = next {
+        let link = &params[function][param];
+        steps.push(link.step(confidence));
+        next = link.next;
+    }
+    steps
+}
+
+/// A request that looks up the host of its URL.
+struct Request<'a> {
+    url: &'a Expr,
+    client: String,
+    /// The function and parameter that lead to the request.
+    next: Option<(&'a str, &'a str)>,
+}
+
+/// A place where the host of a URL is resolved and checked.
+struct Validation<'a> {
+    link: Link<'a>,
+    hosts: BTreeSet<String>,
+}
 
 /// Calls of each project function, to follow a client passed as an argument.
 struct Clients<'a> {
@@ -25,9 +81,10 @@ struct Clients<'a> {
 }
 
 struct Summaries<'a> {
-    /// URL or host parameters that are resolved, in functions that also classify
-    /// the resulting address.
-    validated: Params<'a>,
+    /// Functions that classify an address, also through a function that they call.
+    classifies: BTreeSet<&'a str>,
+    /// URL or host parameters that are resolved.
+    resolved: Params<'a>,
     /// URL parameters that are requested through a client that resolves them again.
     requested: Params<'a>,
     /// Functions that replace `socket.getaddrinfo` to pin an address.
@@ -43,7 +100,10 @@ pub(super) fn check(
     let program = Program::new(index, &sources);
     let summaries = Summaries::new(&program);
     let mut found = Vec::new();
-    if !summaries.validated.is_empty() && !program.scopes().any(replaces_lookup) {
+    let replaced = program
+        .scopes()
+        .any(|scope| replaces_lookup(&program, scope));
+    if !replaced {
         for function in program.functions.values() {
             found.extend(findings(&program, &summaries, function, severity));
         }
@@ -53,13 +113,18 @@ pub(super) fn check(
 
 /// Whether the scope replaces `socket.getaddrinfo` without restoring it. Every lookup of
 /// the project then passes through the replacement.
-fn replaces_lookup(scope: Scope) -> bool {
+fn replaces_lookup<'a>(program: &'a Program<'a>, scope: Scope<'a>) -> bool {
     let assigned = expressions(scope.body());
-    let assigned = assigned.into_iter().filter(|expr| {
-        matches!(expr, Expr::Attribute(attr)
-            if attr.attr.as_str() == "getaddrinfo" && attr.ctx.is_store())
-    });
-    assigned.count() == 1
+    let assigned = assigned.into_iter();
+    assigned
+        .filter(|expr| is_lookup_store(program, scope, expr))
+        .count()
+        == 1
+}
+
+fn is_lookup_store<'a>(program: &'a Program<'a>, scope: Scope<'a>, expr: &Expr) -> bool {
+    matches!(expr, Expr::Attribute(attr) if attr.attr.as_str() == "getaddrinfo" && attr.ctx.is_store())
+        && program.resolve(scope, expr).as_deref() == Some("socket.getaddrinfo")
 }
 
 fn findings<'a>(
@@ -71,52 +136,73 @@ fn findings<'a>(
     let scope = function.scope();
     let calls = calls(scope);
     let mut validations = Vec::new();
+    let name = function.qname.as_str();
+    if summaries.pins_lookup.contains(name) {
+        return Vec::new();
+    }
     for call in &calls {
-        let Some((callee, bound)) = run_by(program, scope, call) else {
+        if summaries.classifies.contains(name) {
+            if let Some((host, lookup)) = resolved_host(program, scope, call) {
+                validations.push(Validation {
+                    link: Link {
+                        call,
+                        scope,
+                        callee: lookup,
+                        next: None,
+                    },
+                    hosts: hosts(program, scope, host),
+                });
+            }
+        }
+        let Some((callee, bound)) = program.run_by(scope, call) else {
             continue;
         };
-        if summaries.pins_lookup.contains(callee.qname.as_str()) {
-            return Vec::new();
-        }
-        if let Some(params) = summaries.validated.get(callee.qname.as_str()) {
-            for (param, value) in bound {
-                if params.contains(param) {
-                    validations.push((*call, callee, hosts(program, scope, value)));
-                }
+        for (param, value) in bound {
+            if summaries.validates(&callee.qname, param) {
+                validations.push(Validation {
+                    link: Link {
+                        call,
+                        scope,
+                        callee: callee.qname.clone(),
+                        next: Some((&callee.qname, param)),
+                    },
+                    hosts: hosts(program, scope, value),
+                });
             }
         }
     }
-    let mut requests: BTreeMap<usize, Vec<(&ExprCall, String)>> = BTreeMap::new();
+    if validations.is_empty() {
+        return Vec::new();
+    }
+    let mut requests: BTreeMap<usize, Vec<Link>> = BTreeMap::new();
     for call in calls {
-        let Some((url, client)) = request(program, summaries, scope, call) else {
-            continue;
-        };
-        let requested = hosts(program, scope, url);
-        let validation = validations.iter().position(|(validation, _, hosts)| {
-            validation.start() < call.start() && !hosts.is_disjoint(&requested)
-        });
-        if let Some(validation) = validation {
-            requests.entry(validation).or_default().push((call, client));
+        for request in requests_of(program, summaries, scope, call) {
+            let requested = hosts(program, scope, request.url);
+            // `get(check(url))` checks first. The last check before the request counts.
+            let validation = validations.iter().rposition(|validation| {
+                let checked = validation.link.call;
+                checked.start() != call.start()
+                    && checked.end() <= call.end()
+                    && !validation.hosts.is_disjoint(&requested)
+            });
+            if let Some(validation) = validation {
+                requests.entry(validation).or_default().push(Link {
+                    call,
+                    scope,
+                    callee: request.client,
+                    next: request.next,
+                });
+                break;
+            }
         }
     }
     let module = scope.module;
-    let step = |call: &ExprCall, callee: &str, confidence| {
-        let (line, column) = module.position(call);
-        EvidenceStep {
-            caller: scope.name(),
-            callee: callee.to_string(),
-            file: module.file.clone(),
-            line,
-            column,
-            confidence,
-        }
-    };
     let mut findings = Vec::new();
     for (validation, requests) in requests {
-        let (validation, validator, _) = &validations[validation];
-        let checked = step(validation, &validator.qname, EdgeConfidence::Proven);
-        let (first, client) = &requests[0];
-        let (line, column) = module.position(*first);
+        let checked = &validations[validation].link;
+        let first = &requests[0];
+        let client = &first.callee;
+        let (line, column) = module.position(first.call);
         let others = match requests.len() - 1 {
             0 => String::new(),
             1 => ", as does 1 later request".to_string(),
@@ -130,17 +216,24 @@ fn findings<'a>(
             line,
             column,
             scope.name(),
-            vec![validator.qname.clone(), client.clone()],
+            vec![checked.callee.clone(), client.clone()],
             format!(
                 "{client} resolves the host again after '{}' resolved and checked it (line {}){others}; a DNS answer that changes in between reaches a private address. Connect to the checked address instead",
-                validator.qname, checked.line,
+                checked.callee,
+                module.position(checked.call).0,
             ),
             None,
         );
-        let sent = requests
-            .iter()
-            .map(|(call, client)| step(call, client, EdgeConfidence::Plausible));
-        finding.evidence = std::iter::once(checked).chain(sent).collect();
+        let confidence = EdgeConfidence::Proven;
+        finding.evidence = vec![checked.step(confidence)];
+        let checks = path(&summaries.resolved, checked.next, confidence);
+        finding.evidence.extend(checks);
+        for request in &requests {
+            let confidence = EdgeConfidence::Plausible;
+            finding.evidence.push(request.step(confidence));
+            let sent = path(&summaries.requested, request.next, confidence);
+            finding.evidence.extend(sent);
+        }
         findings.push(finding);
     }
     findings
@@ -164,15 +257,13 @@ impl<'a> Summaries<'a> {
                     Expr::Attribute(attr) if is_address_property(attr.attr.as_str()) => {
                         classifies.insert(name.as_str());
                     }
-                    Expr::Attribute(attr)
-                        if attr.attr.as_str() == "getaddrinfo" && attr.ctx.is_store() =>
-                    {
+                    Expr::Attribute(_) if is_lookup_store(program, scope, expr) => {
                         pins_lookup.insert(name.as_str());
                     }
                     Expr::Call(call) => {
                         parses_address |= program.resolve(scope, &call.func).as_deref()
                             == Some("ipaddress.ip_address");
-                        if let Some((callee, _)) = run_by(program, scope, call) {
+                        if let Some((callee, _)) = program.run_by(scope, call) {
                             callees.entry(name).or_default().insert(&callee.qname);
                             callers
                                 .entry(&callee.qname)
@@ -191,39 +282,41 @@ impl<'a> Summaries<'a> {
         reach_callers(&callees, &mut classifies);
         reach_callers(&callees, &mut pins_lookup);
 
-        let mut validated = Params::new();
-        propagate(program, &mut validated, |_, scope, call| {
-            Vec::from_iter(resolved_host(program, scope, call))
-        });
-        validated.retain(|name, _| classifies.contains(name));
+        let mut resolved = Params::new();
+        propagate(
+            program,
+            &mut resolved,
+            |_, _| true,
+            |scope, call| Vec::from_iter(resolved_host(program, scope, call)),
+        );
         let mut summaries = Self {
-            validated,
+            classifies,
+            resolved,
             requested: Params::new(),
             pins_lookup,
             clients: Clients { program, callers },
         };
-        if summaries.validated.is_empty() {
-            return summaries;
-        }
+        // A parameter that its own function validates is reported there.
         let mut requested = Params::new();
-        propagate(program, &mut requested, |function, scope, call| {
-            // A function that validates its own URL is reported by itself.
-            if summaries.validated.contains_key(function) {
-                return Vec::new();
-            }
+        let counts = |function: &str, param: &str| !summaries.validates(function, param);
+        propagate(program, &mut requested, counts, |scope, call| {
             let request = summaries.clients.request(scope, call);
-            Vec::from_iter(request.map(|(url, _)| url))
-        });
-        requested.retain(|name, _| {
-            let validates = callees.get(name).is_some_and(|callees| {
-                let mut callees = callees.iter();
-                callees.any(|callee| summaries.validated.contains_key(callee))
-            });
-            !validates && !summaries.validated.contains_key(name)
+            Vec::from_iter(request.map(|request| (request.url, request.client)))
         });
         summaries.requested = requested;
         summaries
     }
+
+    /// Whether the function resolves the host in `param` and checks the address.
+    fn validates(&self, function: &str, param: &str) -> bool {
+        self.classifies.contains(function) && has(&self.resolved, function, param)
+    }
+}
+
+fn has(params: &Params, function: &str, param: &str) -> bool {
+    params
+        .get(function)
+        .is_some_and(|params| params.contains_key(param))
 }
 
 /// Extend `names` with every function that calls one of them, at any depth.
@@ -245,67 +338,73 @@ fn reach_callers<'a>(
 }
 
 /// Find the parameters that reach the operands selected by `operands`, directly or
-/// through calls of other project functions.
+/// through calls of other project functions. Only parameters that
+/// satisfy `counts` are recorded.
 fn propagate<'a>(
     program: &'a Program<'a>,
     params: &mut Params<'a>,
-    operands: impl Fn(&str, Scope<'a>, &'a ExprCall) -> Vec<&'a Expr>,
+    counts: impl Fn(&str, &str) -> bool,
+    operands: impl Fn(Scope<'a>, &'a ExprCall) -> Vec<(&'a Expr, String)>,
 ) {
-    let mut passes: Vec<(
-        &'a Function<'a>,
-        &'a Function<'a>,
-        &'a str,
-        BTreeSet<String>,
-    )> = Vec::new();
-    for (name, function) in &program.functions {
+    let add =
+        |params: &mut Params<'a>, function: &'a Function<'a>, param: &'a str, link: Link<'a>| {
+            let function = function.qname.as_str();
+            let is_new = counts(function, param) && !has(params, function, param);
+            if is_new {
+                params.entry(function).or_default().insert(param, link);
+            }
+            is_new
+        };
+    let mut passes = Vec::new();
+    for function in program.functions.values() {
         let scope = function.scope();
-        let own: BTreeSet<&str> = function
-            .def
-            .parameters
-            .iter_non_variadic_params()
-            .map(|param| param.parameter.name.as_str())
-            .collect();
+        let own = Vec::from_iter(parameters(function));
         for call in calls(scope) {
-            for operand in operands(name, scope, call) {
+            for (operand, callee) in operands(scope, call) {
                 let sources = hosts(program, scope, operand);
-                let reached = own.iter().filter(|param| sources.contains(**param));
-                params.entry(name).or_default().extend(reached);
+                let link = || Link {
+                    call,
+                    scope,
+                    callee: callee.clone(),
+                    next: None,
+                };
+                for param in own.iter().filter(|param| sources.contains(**param)) {
+                    add(params, function, param, link());
+                }
                 // A nested function that reads a parameter of the enclosing one.
                 let outer = function.parent.as_ref();
                 if let Some(outer) = outer.and_then(|outer| program.functions.get(outer)) {
-                    let outer_params = outer.def.parameters.iter_non_variadic_params();
-                    let reached = outer_params
-                        .map(|param| param.name().as_str())
-                        .filter(|param| sources.contains(*param) && !function.binds(param));
-                    params.entry(&outer.qname).or_default().extend(reached);
+                    for param in parameters(outer) {
+                        if sources.contains(param) && !function.binds(param) {
+                            add(params, outer, param, link());
+                        }
+                    }
                 }
             }
-            if let Some((callee, bound)) = run_by(program, scope, call) {
+            if let Some((callee, bound)) = program.run_by(scope, call) {
                 for (param, value) in bound {
                     let sources = hosts(program, scope, value);
-                    if own.iter().any(|name| sources.contains(*name)) {
-                        passes.push((function, callee, param, sources));
+                    for own in own.iter().filter(|own| sources.contains(**own)) {
+                        passes.push((function, *own, call, callee.qname.as_str(), param));
                     }
                 }
             }
         }
     }
-    params.retain(|_, names| !names.is_empty());
+    // The links of one round use only those of earlier rounds and passes.
     loop {
         let mut changed = false;
-        for (caller, callee, param, sources) in &passes {
-            let reaches = params
-                .get(callee.qname.as_str())
-                .is_some_and(|names| names.contains(param));
-            if !reaches {
+        for (caller, own, call, callee, param) in &passes {
+            if !has(params, callee, param) {
                 continue;
             }
-            for own in caller.def.parameters.iter_non_variadic_params() {
-                let own = own.parameter.name.as_str();
-                if sources.contains(own) {
-                    changed |= params.entry(&caller.qname).or_default().insert(own);
-                }
-            }
+            let link = Link {
+                call,
+                scope: caller.scope(),
+                callee: callee.to_string(),
+                next: Some((callee, param)),
+            };
+            changed |= add(params, caller, own, link);
         }
         if !changed {
             return;
@@ -313,41 +412,9 @@ fn propagate<'a>(
     }
 }
 
-/// The project function that a call runs, with its arguments. A call may also hand the
-/// function to a thread: `await asyncio.to_thread(function, argument)`.
-fn run_by<'a>(
-    program: &'a Program<'a>,
-    scope: Scope<'a>,
-    call: &'a ExprCall,
-) -> Option<(&'a Function<'a>, Vec<(&'a str, &'a Expr)>)> {
-    if let Some(callee) = program.callee(scope, call) {
-        return Some((callee, callee.bind(call)));
-    }
-    let position = match program.resolve(scope, &call.func).as_deref() {
-        Some(
-            "asyncio.to_thread"
-            | "anyio.to_thread.run_sync"
-            | "starlette.concurrency.run_in_threadpool"
-            | "fastapi.concurrency.run_in_threadpool",
-        ) => 0,
-        _ => match &*call.func {
-            Expr::Attribute(method) if method.attr.as_str() == "submit" => 0,
-            Expr::Attribute(method) if method.attr.as_str() == "run_in_executor" => 1,
-            _ => return None,
-        },
-    };
-    let function = call.arguments.args.get(position)?;
-    let callee = program.function(scope, function)?;
-    Some((callee, callee.bind_from(call, position + 1)))
-}
-
-fn calls<'a>(scope: Scope<'a>) -> Vec<&'a ExprCall> {
-    let mut calls: Vec<_> = expressions(scope.body())
-        .into_iter()
-        .filter_map(Expr::as_call_expr)
-        .collect();
-    calls.sort_by_key(|call| call.start());
-    calls
+fn parameters<'a>(function: &Function<'a>) -> impl Iterator<Item = &'a str> {
+    let params = function.def.parameters.iter_non_variadic_params();
+    params.map(|param| param.name().as_str())
 }
 
 fn is_address_property(name: &str) -> bool {
@@ -357,86 +424,137 @@ fn is_address_property(name: &str) -> bool {
     )
 }
 
-/// The host operand of a DNS lookup.
+/// The host operand and the name of a DNS lookup.
 fn resolved_host<'a>(
     program: &'a Program<'a>,
     scope: Scope<'a>,
     call: &'a ExprCall,
-) -> Option<&'a Expr> {
-    let is_lookup = match &*call.func {
+) -> Option<(&'a Expr, String)> {
+    let name = match (program.resolve(scope, &call.func), &*call.func) {
+        (Some(name), _) if is_lookup(&name) => name,
         // `loop.getaddrinfo` is a method of an event loop.
-        Expr::Attribute(attr) if attr.attr.as_str() == "getaddrinfo" => true,
-        func => matches!(
-            program.resolve(scope, func).as_deref(),
-            Some("socket.getaddrinfo" | "socket.gethostbyname" | "socket.gethostbyname_ex")
-        ),
+        (_, Expr::Attribute(attr)) if attr.attr.as_str() == "getaddrinfo" => attr.attr.to_string(),
+        _ => {
+            // `asyncio.to_thread(socket.getaddrinfo, host, None)`
+            let (function, given) = program.handed_to_thread(scope, call)?;
+            let name = program
+                .resolve(scope, function)
+                .filter(|name| is_lookup(name))?;
+            return Some((call.arguments.args.get(given)?, format!("{name}()")));
+        }
     };
-    is_lookup.then(|| argument(call, 0, "host")).flatten()
+    Some((argument(call, 0, "host")?, format!("{name}()")))
 }
 
-/// URL operand and name of the client if `call` sends a request that resolves the
-/// URL's host again, directly or through a project function.
-fn request<'a>(
+fn is_lookup(name: &str) -> bool {
+    matches!(
+        name,
+        "socket.getaddrinfo" | "socket.gethostbyname" | "socket.gethostbyname_ex"
+    )
+}
+
+/// Requests that `call` sends directly or through a project function, if they resolve the
+/// host of their URL again.
+fn requests_of<'a>(
     program: &'a Program<'a>,
     summaries: &Summaries<'a>,
     scope: Scope<'a>,
     call: &'a ExprCall,
-) -> Option<(&'a Expr, String)> {
+) -> Vec<Request<'a>> {
     if let Some(found) = summaries.clients.request(scope, call) {
-        return Some(found);
+        return vec![found];
     }
-    let (callee, bound) = run_by(program, scope, call)?;
+    let Some((callee, bound)) = program.run_by(scope, call) else {
+        return Vec::new();
+    };
     if let Some(params) = summaries.requested.get(callee.qname.as_str()) {
-        let url = bound.iter().find(|(param, _)| params.contains(param));
-        if let Some((_, url)) = url {
-            return Some((url, format!("'{}'", callee.qname)));
-        }
+        let urls = bound.iter().filter(|(param, _)| params.contains_key(param));
+        return Vec::from_iter(urls.map(|(param, url)| Request {
+            url,
+            client: format!("'{}'", callee.qname),
+            next: Some((callee.qname.as_str(), param)),
+        }));
     }
     // A helper that receives both the client and the URL.
-    let (client, name) = bound.iter().find_map(|(param, value)| {
+    let client = bound.iter().find_map(|(param, value)| {
         let client = summaries.clients.default_client(scope, value)?;
         Some((*param, client))
-    })?;
+    });
+    let Some((client, name)) = client else {
+        return Vec::new();
+    };
     let inner = callee.scope();
-    calls(inner).into_iter().find_map(|call| {
+    let found = calls(inner).into_iter().find_map(|call| {
         let Expr::Attribute(method) = &*call.func else {
             return None;
         };
-        if !matches!(&*method.value, Expr::Name(object) if object.id.as_str() == client) {
+        if !matches!(&*method.value, Expr::Name(object) if object.id.as_str() == client)
+            || uses_proxy(call)
+        {
             return None;
         }
-        let sources = hosts(program, inner, method_url(method.attr.as_str(), call)?);
-        let url = bound.iter().find(|(param, _)| sources.contains(*param))?;
-        Some((url.1, name.clone()))
-    })
+        let sources = hosts(program, inner, method_url(method.attr.as_str(), call, 0)?);
+        let (_, url) = bound.iter().find(|(param, _)| sources.contains(*param))?;
+        Some(Request {
+            url,
+            client: name.clone(),
+            next: None,
+        })
+    });
+    Vec::from_iter(found)
+}
+
+/// A proxy performs the lookup in place of this process.
+fn uses_proxy(call: &ExprCall) -> bool {
+    keyword(call, "proxies")
+        .or(keyword(call, "proxy"))
+        .is_some()
 }
 
 impl<'a> Clients<'a> {
     /// A request sent by a library function or by a client that resolves names itself.
-    fn request(&self, scope: Scope<'a>, call: &'a ExprCall) -> Option<(&'a Expr, String)> {
-        if let Some(name) = library_name(self.program, scope, &call.func) {
+    fn request(&self, scope: Scope<'a>, call: &'a ExprCall) -> Option<Request<'a>> {
+        if uses_proxy(call) {
+            return None;
+        }
+        let (function, given) = self
+            .program
+            .handed_to_thread(scope, call)
+            .unwrap_or((&call.func, 0));
+        let (url, client) = self.requested_url(scope, function, call, given)?;
+        Some(Request {
+            url,
+            client,
+            next: None,
+        })
+    }
+
+    /// URL and client of a call of `function`, whose arguments start at the position
+    /// `given` of `call`.
+    fn requested_url(
+        &self,
+        scope: Scope<'a>,
+        function: &'a Expr,
+        call: &'a ExprCall,
+        given: usize,
+    ) -> Option<(&'a Expr, String)> {
+        if let Some(name) = library_name(self.program, scope, function) {
             if name == "urllib.request.urlopen" || name == "urllib.request.urlretrieve" {
-                return Some((argument(call, 0, "url")?, format!("{name}()")));
+                return Some((argument(call, given, "url")?, format!("{name}()")));
             }
             if let Some((package @ ("requests" | "httpx" | "aiohttp"), method)) =
                 name.rsplit_once('.')
             {
-                // A proxy performs the lookup in place of this process.
-                if keyword(call, "proxies")
-                    .or(keyword(call, "proxy"))
-                    .is_some()
-                {
-                    return None;
-                }
-                return Some((method_url(method, call)?, format!("{package}.{method}()")));
+                let url = method_url(method, call, given)?;
+                return Some((url, format!("{package}.{method}()")));
             }
         }
-        let Expr::Attribute(method) = &*call.func else {
+        let Expr::Attribute(method) = function else {
             return None;
         };
         let url = match method.attr.as_str() {
-            "open" => argument(call, 0, "fullurl")?,
-            name => method_url(name, call)?,
+            "open" => argument(call, given, "fullurl")?,
+            name => method_url(name, call, given)?,
         };
         let client = self.default_client(scope, &method.value)?;
         ((client == "urllib.request.build_opener()") == (method.attr.as_str() == "open"))
@@ -462,13 +580,17 @@ impl<'a> Clients<'a> {
                     if mounts_custom_adapter(program, at, id) {
                         return None;
                     }
-                    let mut values = bindings(program, at, id);
+                    let mut values = bindings(program, at, name);
                     if values.is_empty() {
                         values = self.arguments(at, id)?;
                     }
+                    // An imported client may have another name where it is created.
+                    let global = program.resolve(at, expr);
+                    let own = global.as_deref().and_then(|name| name.rsplit('.').next());
+                    let own = own.unwrap_or(id);
                     if values
                         .iter()
-                        .any(|(_, at)| mounts_custom_adapter(program, *at, id))
+                        .any(|(_, at)| mounts_custom_adapter(program, *at, own))
                     {
                         return None;
                     }
@@ -500,7 +622,7 @@ impl<'a> Clients<'a> {
         params.find(|param| param.name().as_str() == name)?;
         let callers = self.callers.get(function.qname.as_str())?;
         let values = callers.iter().map(|(at, call)| {
-            let (_, bound) = run_by(self.program, *at, call)?;
+            let (_, bound) = self.program.run_by(*at, call)?;
             let (_, value) = bound.into_iter().find(|(param, _)| *param == name)?;
             Some((value, *at))
         });
@@ -554,13 +676,13 @@ fn library_name<'a>(program: &'a Program<'a>, scope: Scope<'a>, expr: &Expr) -> 
     }
 }
 
-/// URL operand of an HTTP client method.
-fn method_url<'a>(method: &str, call: &'a ExprCall) -> Option<&'a Expr> {
+/// URL operand of an HTTP client method whose arguments start at the position `given`.
+fn method_url<'a>(method: &str, call: &'a ExprCall, given: usize) -> Option<&'a Expr> {
     match method {
         "get" | "post" | "put" | "patch" | "delete" | "head" | "options" | "ws_connect" => {
-            argument(call, 0, "url")
+            argument(call, given, "url")
         }
-        "request" | "stream" => argument(call, 1, "url"),
+        "request" | "stream" => argument(call, given + 1, "url"),
         _ => None,
     }
 }
@@ -569,12 +691,15 @@ fn method_url<'a>(method: &str, call: &'a ExprCall) -> Option<&'a Expr> {
 fn bindings<'a>(
     program: &'a Program<'a>,
     scope: Scope<'a>,
-    name: &str,
+    name: &'a ExprName,
 ) -> Vec<(&'a Expr, Scope<'a>)> {
-    let Some((values, at)) = program.local_values(scope, name) else {
-        let global = format!("{}.{name}", scope.module.name);
-        let values = program.constant(&global).unwrap_or_default().iter();
+    let id = name.id.as_str();
+    let Some((values, at)) = program.local_values(scope, id) else {
+        let resolved = program.resolve(scope, &Expr::Name(name.clone()));
+        let values = resolved.and_then(|name| program.constant(&name));
         return values
+            .unwrap_or_default()
+            .iter()
             .map(|(value, module)| {
                 let at = Scope {
                     module,
@@ -589,7 +714,7 @@ fn bindings<'a>(
         if let Stmt::With(with) = stmt {
             for item in &with.items {
                 let target = item.optional_vars.as_deref();
-                if matches!(target, Some(Expr::Name(target)) if target.id.as_str() == name) {
+                if matches!(target, Some(Expr::Name(target)) if target.id.as_str() == id) {
                     found.push((&item.context_expr, at));
                 }
             }
@@ -608,7 +733,7 @@ fn mounts_custom_adapter(program: &Program, scope: Scope, client: &str) -> bool 
                     return true;
                 };
                 let values = match adapter {
-                    Expr::Name(name) => bindings(program, scope, name.id.as_str()),
+                    Expr::Name(name) => bindings(program, scope, name),
                     other => vec![(other, scope)],
                 };
                 values.is_empty()
@@ -686,7 +811,13 @@ fn hosts<'a>(program: &'a Program<'a>, scope: Scope<'a>, expr: &'a Expr) -> BTre
             Expr::BinOp(op) if matches!(op.op, Operator::Add | Operator::Div) => {
                 pending.push(&op.left);
             }
-            Expr::Subscript(item) => pending.push(&item.value),
+            // `data["url"]` is one value of the mapping; `parts[0]` is a part of the URL.
+            Expr::Subscript(item) => match (dotted(&item.value), string_literal(&item.slice)) {
+                (Some(mapping), Some(key)) => {
+                    found.insert(format!("{mapping}[{key}]"));
+                }
+                _ => pending.push(&item.value),
+            },
             Expr::FString(text) => {
                 let mut elements = text.value.elements();
                 let first = elements.next();
@@ -704,38 +835,39 @@ fn hosts<'a>(program: &'a Program<'a>, scope: Scope<'a>, expr: &'a Expr) -> BTre
             }
             Expr::Call(call) => {
                 let first = call.arguments.args.first();
-                match &*call.func {
-                    Expr::Attribute(method) => match method.attr.as_str() {
-                        "strip" | "rstrip" | "lstrip" | "lower" | "split" | "rsplit" | "encode"
-                        | "decode" | "removesuffix" | "replace" | "partition" | "geturl" => {
-                            pending.push(&method.value)
-                        }
-                        "urlparse" | "urlsplit" | "urljoin" | "Request" | "URL" | "quote" => {
-                            pending.extend(first);
-                        }
-                        _ => {}
-                    },
-                    Expr::Name(function)
-                        if matches!(
-                            function.id.as_str(),
-                            "str"
-                                | "urlparse"
-                                | "urlsplit"
-                                | "urljoin"
-                                | "Request"
-                                | "URL"
-                                | "cast"
-                        ) =>
-                    {
+                let name = match &*call.func {
+                    Expr::Attribute(method) => method.attr.as_str(),
+                    _ => "",
+                };
+                let resolved = program.resolve(scope, &call.func).unwrap_or_default();
+                let function = resolved.rsplit('.').next().unwrap_or_default();
+                let keeps_host = |name: &str| {
+                    matches!(
+                        name,
+                        "urlparse" | "urlsplit" | "urljoin" | "Request" | "URL" | "quote"
+                    )
+                };
+                if let Some(callee) = program.callee(scope, call) {
+                    // A validator usually returns the URL it was given.
+                    if returns_own_param(callee) || keeps_host(&callee.def.name) {
                         pending.extend(first);
                     }
-                    _ => pending.extend(
-                        // A validator usually returns the URL it was given.
-                        program
-                            .callee(scope, call)
-                            .filter(|callee| returns_own_param(callee))
-                            .and(first),
-                    ),
+                } else if keeps_host(function)
+                    || keeps_host(name)
+                    || matches!(function, "str" | "cast")
+                {
+                    pending.extend(first);
+                } else if let Expr::Attribute(method) = &*call.func {
+                    // `url.replace(host, address)` may insert the checked address.
+                    let keeps_text = match name {
+                        "strip" | "rstrip" | "lstrip" | "lower" | "split" | "rsplit" | "encode"
+                        | "decode" | "removesuffix" | "partition" | "geturl" => true,
+                        "replace" => first.is_some_and(Expr::is_string_literal_expr),
+                        _ => false,
+                    };
+                    if keeps_text {
+                        pending.push(&method.value);
+                    }
                 }
             }
             _ => {}
