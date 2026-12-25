@@ -6,7 +6,7 @@ use crate::workspace::resolve_relative_import;
 use ruff_python_ast::visitor::source_order::{self, SourceOrderVisitor};
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{
-    AnyNodeRef, ExceptHandler, Expr, ExprCall, Stmt, StmtClassDef, StmtFunctionDef,
+    AnyNodeRef, ExceptHandler, Expr, ExprCall, ExprName, Stmt, StmtClassDef, StmtFunctionDef,
 };
 use ruff_text_size::Ranged;
 use std::collections::{BTreeMap, BTreeSet};
@@ -295,6 +295,17 @@ impl<'a> Program<'a> {
         if let Some(callee) = self.callee(scope, call) {
             return Some((callee, callee.bind(call)));
         }
+        let (function, given) = self.handed_to_thread(scope, call)?;
+        let callee = self.function(scope, function)?;
+        Some((callee, callee.bind_from(call, given)))
+    }
+
+    /// The function that a call hands to a thread, and the position of its first argument.
+    pub fn handed_to_thread(
+        &'a self,
+        scope: Scope<'a>,
+        call: &'a ExprCall,
+    ) -> Option<(&'a Expr, usize)> {
         let position = match self.resolve(scope, &call.func).as_deref() {
             Some(
                 "asyncio.to_thread"
@@ -308,9 +319,7 @@ impl<'a> Program<'a> {
                 _ => return None,
             },
         };
-        let function = call.arguments.args.get(position)?;
-        let callee = self.function(scope, function)?;
-        Some((callee, callee.bind_from(call, position + 1)))
+        Some((call.arguments.args.get(position)?, position + 1))
     }
 
     /// Values bound to `name` in the function scopes visible from `scope`.
@@ -498,6 +507,20 @@ pub(super) fn for_each_stmt<'a>(body: &'a [Stmt], visit: &mut dyn FnMut(&'a Stmt
             for_each_stmt(nested, visit);
         }
     }
+}
+
+/// The last statement that always runs before `name` is read and replaces its value. Only
+/// direct assignments in the body of the function are considered.
+pub(super) fn last_overwrite<'a>(function: &Function<'a>, name: &ExprName) -> Option<&'a Stmt> {
+    function.def.body.iter().rfind(|stmt| {
+        let target = match stmt {
+            Stmt::Assign(assign) => assign.targets.first(),
+            Stmt::AnnAssign(assign) if assign.value.is_some() => Some(&*assign.target),
+            _ => None,
+        };
+        stmt.end() <= name.start()
+            && matches!(target, Some(Expr::Name(target)) if target.id == name.id)
+    })
 }
 
 /// `name = value` bindings of one scope, including annotated and walrus forms.

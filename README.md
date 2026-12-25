@@ -111,6 +111,7 @@ pyrx check --project . --baseline .pyrx-baseline.json --patch-file pr.diff
   - [`heavy-import-leak`](docs/checks/heavy-import-leak.md): Lightweight modules importing heavyweight packages (`torch`, `tensorflow`, `pandas`, etc.) at top level without Python 3.15 `lazy import`.
 - **Category F — Trust Boundaries**:
   - [`signing-key-fallback`](docs/checks/signing-key-fallback.md): Token, cookie and webhook signing keys that fall back to a string literal when an environment variable is unset.
+  - [`ssrf-dns-rebinding`](docs/checks/ssrf-dns-rebinding.md): URLs whose host is resolved and checked for private addresses, and then resolved again by the HTTP client.
 
 #### Configuration (`.pyrx.toml` or `[tool.pyrx]` in `pyproject.toml`)
 

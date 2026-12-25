@@ -53,6 +53,7 @@
 | Check | Default | Severity | Summary |
 | :--- | :---: | :---: | :--- |
 | [`signing-key-fallback`](signing-key-fallback.md) | `off` | `error` | Token, cookie and webhook signing keys that fall back to a string literal when an environment variable is unset. |
+| [`ssrf-dns-rebinding`](ssrf-dns-rebinding.md) | `off` | `warning` | URLs whose host is resolved and checked for private addresses, and then resolved again by the HTTP client. |
 
 ---
 
