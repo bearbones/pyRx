@@ -42,6 +42,7 @@ impl ModuleCache {
                     env!("CARGO_PKG_VERSION"),
                     include_str!("indexer.rs"),
                     include_str!("syntax.rs"),
+                    include_str!("dict_guards.rs"),
                     include_str!("workspace.rs"),
                     include_str!("cache.rs"),
                     include_str!("../Cargo.lock")

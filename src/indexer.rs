@@ -1,8 +1,11 @@
+use crate::dict_guards::{Branch, Fact, KeyFlow, Outcome, keeps_keys};
 use crate::model::*;
 use crate::syntax::parse_module;
 use crate::workspace::{SourceModule, WorkspaceConfig, resolve_relative_import};
+use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::{
-    CmpOp, ExceptHandler, Expr, ModModule, Operator, Stmt, StmtClassDef, StmtFunctionDef, UnaryOp,
+    BoolOp, CmpOp, Comprehension, ExceptHandler, Expr, ModModule, Operator, Stmt, StmtClassDef,
+    StmtFunctionDef, UnaryOp,
 };
 use ruff_source_file::LineIndex;
 use ruff_text_size::{Ranged, TextRange, TextSize};
@@ -227,7 +230,9 @@ struct ScopeFrame {
     var_resource_allocs: BTreeMap<String, (String, ResourceKind, u32, u32)>,
     var_dict_keys: BTreeMap<String, BTreeSet<String>>,
     local_functions: BTreeMap<String, String>,
+    /// Keys stored earlier in the scope.
     guarded_dict_keys: BTreeSet<(String, String)>,
+    key_flow: KeyFlow,
     param_names: BTreeSet<String>,
     used_params: BTreeSet<String>,
     raises: Vec<RaiseSite>,
@@ -264,6 +269,8 @@ struct ModuleAstIndexer<'a> {
     module_locks: BTreeMap<String, (ResourceKind, String)>,
     dunder_all: Option<Vec<String>>,
     has_main_guard: bool,
+    /// Module-level functions that never return normally.
+    raising_functions: BTreeSet<String>,
 
     scope_stack: Vec<ScopeFrame>,
     try_stack: Vec<TryScope>,
@@ -310,6 +317,7 @@ impl<'a> ModuleAstIndexer<'a> {
             module_locks: BTreeMap::new(),
             dunder_all: None,
             has_main_guard: false,
+            raising_functions: BTreeSet::new(),
             scope_stack: Vec::new(),
             try_stack: Vec::new(),
             with_stack: Vec::new(),
@@ -359,6 +367,10 @@ impl<'a> ModuleAstIndexer<'a> {
             match stmt {
                 Stmt::FunctionDef(f) => {
                     self.local_defs.insert(f.name.id.to_string());
+                    if always_raises(f) {
+                        self.raising_functions
+                            .insert(format!("{}.{}", self.module_name, f.name.id));
+                    }
                 }
                 Stmt::ClassDef(c) => {
                     self.local_classes.insert(c.name.id.to_string());
@@ -446,6 +458,7 @@ impl<'a> ModuleAstIndexer<'a> {
             var_dict_keys: BTreeMap::new(),
             local_functions: BTreeMap::new(),
             guarded_dict_keys: BTreeSet::new(),
+            key_flow: KeyFlow::default(),
             param_names: BTreeSet::new(),
             used_params: BTreeSet::new(),
             raises: Vec::new(),
@@ -644,6 +657,9 @@ impl<'a> ModuleAstIndexer<'a> {
                     self.has_main_guard = true;
                 }
                 self.visit_expr(&if_stmt.test);
+                // `(when true, when false)` for each test evaluated so far.
+                let mut tests = vec![self.both_outcomes(&if_stmt.test)];
+                let mut outcomes = Vec::new();
 
                 self.guard_stack.push(GuardScope {
                     kind: guard_kind,
@@ -651,9 +667,7 @@ impl<'a> ModuleAstIndexer<'a> {
                     in_true_branch: true,
                     line,
                 });
-                for s in &if_stmt.body {
-                    self.visit_stmt(s);
-                }
+                outcomes.push(self.visit_branch(&if_stmt.body, [tests[0].0.clone()]));
                 self.guard_stack.pop();
 
                 let mut prev_guards = vec![(guard_kind, cond_str.clone(), line)];
@@ -666,26 +680,26 @@ impl<'a> ModuleAstIndexer<'a> {
                             line: *gl,
                         });
                     }
+                    let rejected: Vec<Fact> = tests.iter().map(|(_, no)| no.clone()).collect();
                     if let Some(test) = &clause.test {
                         let (cl_line, _) = self.line_col(test.range().start());
                         let cl_str = self.slice_range(test.range()).trim().to_string();
                         let cl_kind = classify_guard(test, &cl_str);
-                        self.visit_expr(test);
+                        self.visit_expr_assuming(test, Fact::all(rejected.clone()));
+                        let known = self.both_outcomes(test);
                         self.guard_stack.push(GuardScope {
                             kind: cl_kind,
                             expr: cl_str.clone(),
                             in_true_branch: true,
                             line: cl_line,
                         });
-                        for s in &clause.body {
-                            self.visit_stmt(s);
-                        }
+                        let assumed = rejected.into_iter().chain([known.0.clone()]);
+                        outcomes.push(self.visit_branch(&clause.body, assumed));
+                        tests.push(known);
                         self.guard_stack.pop();
                         prev_guards.push((cl_kind, cl_str, cl_line));
                     } else {
-                        for s in &clause.body {
-                            self.visit_stmt(s);
-                        }
+                        outcomes.push(self.visit_branch(&clause.body, rejected));
                     }
                     for _ in 0..prev_guards.len().saturating_sub(if clause.test.is_some() {
                         1
@@ -696,13 +710,15 @@ impl<'a> ModuleAstIndexer<'a> {
                     }
                 }
 
-                // If `if "k" not in d: return/raise/continue/break`, then after the `if` block
-                // `"k"` is guaranteed to be in `d` for the rest of the current scope.
-                if if_stmt.elif_else_clauses.is_empty() && suite_always_exits(&if_stmt.body) {
-                    for pair in extract_negated_dict_key_guards(&cond_str) {
-                        self.current_scope_mut().guarded_dict_keys.insert(pair);
-                    }
+                if if_stmt
+                    .elif_else_clauses
+                    .last()
+                    .is_none_or(|c| c.test.is_some())
+                {
+                    let rejected = tests.into_iter().map(|(_, no)| no);
+                    outcomes.push(self.visit_branch(&[], rejected));
                 }
+                self.join_branches(outcomes);
             }
             Stmt::With(with_stmt) => {
                 let (line, _) = self.line_col(with_stmt.range.start());
@@ -710,6 +726,7 @@ impl<'a> ModuleAstIndexer<'a> {
                 for item in &with_stmt.items {
                     self.visit_expr(&item.context_expr);
                     if let Some(opt_var) = &item.optional_vars {
+                        self.rebind_target(opt_var);
                         self.visit_expr(opt_var);
                     }
                     let ctx_str = self
@@ -752,8 +769,17 @@ impl<'a> ModuleAstIndexer<'a> {
                     pushed += 1;
                 }
                 let contexts_before = self.contexts.len();
-                for s in &with_stmt.body {
-                    self.visit_stmt(s);
+                let suppresses = with_stmt
+                    .items
+                    .iter()
+                    .any(|item| self.suppresses_key_error(&item.context_expr));
+                if suppresses {
+                    // The body may stop early, so nothing it establishes can be relied on.
+                    let branch = self.current_scope().key_flow.enter();
+                    self.visit_handled_suite(&with_stmt.body, true);
+                    self.current_scope_mut().key_flow.leave(branch);
+                } else {
+                    self.visit_handled_suite(&with_stmt.body, false);
                 }
                 if self.contexts.len() == contexts_before && !self.with_stack.is_empty() {
                     let (_, col) = self.line_col(with_stmt.range.start());
@@ -827,25 +853,45 @@ impl<'a> ModuleAstIndexer<'a> {
                     has_finally: !try_stmt.finalbody.is_empty(),
                     line: try_line,
                 });
-                for s in &try_stmt.body {
+                let handles_key_error = self.try_stack.last().is_some_and(|scope| {
+                    let catches = |h: &&HandlerScope| {
+                        h.is_bare_except || h.caught_types.iter().any(|t| catches_key_error(t))
+                    };
+                    scope
+                        .handlers
+                        .iter()
+                        .position(|h| catches(&h))
+                        .is_some_and(|i| {
+                            let ExceptHandler::ExceptHandler(eh) = &try_stmt.handlers[i];
+                            let h = &scope.handlers[i];
+                            !h.rethrows
+                                && !self.suite_raises(&eh.body)
+                                && h.caught_types.iter().any(|t| is_key_error_type(t))
+                        })
+                });
+                let branch = self.current_scope().key_flow.enter();
+                self.visit_handled_suite(&try_stmt.body, handles_key_error);
+                self.try_stack.pop();
+                for s in &try_stmt.orelse {
                     self.visit_stmt(s);
                 }
-                self.try_stack.pop();
+                let completed = self.current_scope_mut().key_flow.leave(branch);
+                let exits = self.suite_exits(&try_stmt.body) || self.suite_exits(&try_stmt.orelse);
+                let mut outcomes = vec![(!exits).then_some(completed)];
 
                 for h in &try_stmt.handlers {
                     let ExceptHandler::ExceptHandler(eh) = h;
                     if let Some(ty) = &eh.type_ {
                         self.visit_expr(ty);
                     }
-                    for s in &eh.body {
-                        self.visit_stmt(s);
-                    }
+                    outcomes.push(self.visit_branch(&eh.body, []));
                 }
-                for s in &try_stmt.orelse {
-                    self.visit_stmt(s);
-                }
-                for s in &try_stmt.finalbody {
-                    self.visit_stmt(s);
+                // `finally` also runs when no branch completed, so it relies on none of them.
+                let entry = self.current_scope().key_flow.enter();
+                let finished = self.visit_branch(&try_stmt.finalbody, []);
+                self.join_branches(outcomes);
+                if let Some(finished) = finished {
+                    self.current_scope_mut().key_flow.follow(&entry, finished);
                 }
             }
             Stmt::Raise(raise_stmt) => {
@@ -896,7 +942,10 @@ impl<'a> ModuleAstIndexer<'a> {
                         .var_types
                         .insert(n.id.to_string(), ann_type);
                 }
-                self.visit_assign_target(&ann.target, ann.value.as_deref());
+                // `data: dict` alone declares a type and leaves the value untouched.
+                if ann.value.is_some() || !ann.target.is_name_expr() {
+                    self.visit_assign_target(&ann.target, ann.value.as_deref());
+                }
             }
             Stmt::AugAssign(aug) => {
                 self.in_mutation_target += 1;
@@ -907,12 +956,11 @@ impl<'a> ModuleAstIndexer<'a> {
             Stmt::For(for_stmt) => {
                 self.visit_expr(&for_stmt.target);
                 self.visit_expr(&for_stmt.iter);
-                for s in &for_stmt.body {
-                    self.visit_stmt(s);
-                }
-                for s in &for_stmt.orelse {
-                    self.visit_stmt(s);
-                }
+                let branch = self.current_scope().key_flow.enter();
+                self.rebind_target(&for_stmt.target);
+                self.visit_branch(&for_stmt.body, []);
+                self.current_scope_mut().key_flow.leave(branch);
+                self.visit_branch(&for_stmt.orelse, []);
             }
             Stmt::While(while_stmt) => {
                 let (line, _) = self.line_col(while_stmt.range.start());
@@ -925,23 +973,20 @@ impl<'a> ModuleAstIndexer<'a> {
                     in_true_branch: true,
                     line,
                 });
-                for s in &while_stmt.body {
-                    self.visit_stmt(s);
-                }
+                let known = self.both_outcomes(&while_stmt.test);
+                self.visit_branch(&while_stmt.body, [known.0]);
                 self.guard_stack.pop();
-                for s in &while_stmt.orelse {
-                    self.visit_stmt(s);
-                }
+                self.visit_branch(&while_stmt.orelse, [known.1]);
             }
             Stmt::Match(match_stmt) => {
                 self.visit_expr(&match_stmt.subject);
                 for case in &match_stmt.cases {
+                    let mut known = Fact::Free;
                     if let Some(g) = &case.guard {
                         self.visit_expr(g);
+                        known = self.both_outcomes(g).0;
                     }
-                    for s in &case.body {
-                        self.visit_stmt(s);
-                    }
+                    self.visit_branch(&case.body, [known]);
                 }
             }
             Stmt::Assert(assert_stmt) => {
@@ -954,6 +999,9 @@ impl<'a> ModuleAstIndexer<'a> {
                 if let Some(msg) = &assert_stmt.msg {
                     self.visit_expr(msg);
                 }
+                self.current_scope_mut()
+                    .key_flow
+                    .assume(&assert_stmt.test, true);
                 self.guard_stack.push(GuardScope {
                     kind: GuardKind::AssertGuard,
                     expr: expr_str,
@@ -987,6 +1035,9 @@ impl<'a> ModuleAstIndexer<'a> {
         match target {
             Expr::Name(n) => {
                 let var = n.id.to_string();
+                if !value.is_some_and(|val| keeps_keys(val, &var)) {
+                    self.current_scope_mut().key_flow.rebind(&var);
+                }
                 if let Some(val) = value {
                     if let Some(keys) = extract_dict_literal_keys(val) {
                         self.current_scope_mut()
@@ -1242,6 +1293,7 @@ impl<'a> ModuleAstIndexer<'a> {
             var_dict_keys: BTreeMap::new(),
             local_functions: BTreeMap::new(),
             guarded_dict_keys: BTreeSet::new(),
+            key_flow: KeyFlow::default(),
             param_names: BTreeSet::new(),
             used_params: BTreeSet::new(),
             raises: Vec::new(),
@@ -1580,6 +1632,7 @@ impl<'a> ModuleAstIndexer<'a> {
             var_dict_keys: BTreeMap::new(),
             local_functions,
             guarded_dict_keys: BTreeSet::new(),
+            key_flow: KeyFlow::default(),
             param_names,
             used_params: BTreeSet::new(),
             raises: Vec::new(),
@@ -1594,9 +1647,11 @@ impl<'a> ModuleAstIndexer<'a> {
             comp_counter: 0,
         });
 
+        let asserted = self.guard_stack.len();
         for stmt in &func.body {
             self.visit_stmt(stmt);
         }
+        self.guard_stack.truncate(asserted);
 
         let fn_frame = self.scope_stack.pop().unwrap();
         // Propagate used outer parameters to enclosing function scopes (closures)
@@ -1718,6 +1773,17 @@ impl<'a> ModuleAstIndexer<'a> {
                     self.visit_expr(&kw.value);
                     self.check_higher_order_arg(&kw.value);
                 }
+                if let Expr::Attribute(attr) = &*call.func {
+                    if let (Expr::Name(n), "setdefault", Some(key)) = (
+                        &*attr.value,
+                        attr.attr.id.as_str(),
+                        call.arguments.args.first().and_then(extract_string_literal),
+                    ) {
+                        self.current_scope_mut()
+                            .key_flow
+                            .assume_key(n.id.as_str(), &key);
+                    }
+                }
                 self.cast_context = prev_cast;
                 self.await_depth = enclosing_await_depth;
             }
@@ -1767,7 +1833,7 @@ impl<'a> ModuleAstIndexer<'a> {
                                 let (line, col) = self.line_col(sub.range.start());
                                 let origin =
                                     self.current_scope().var_call_origins.get(vname).cloned();
-                                let is_param = self.current_scope().param_names.contains(vname);
+                                let is_param = self.holds_parameter(vname);
                                 if origin.is_some() || is_param {
                                     self.current_scope_mut().dict_accesses.push(DictAccessSite {
                                         source_callee: origin,
@@ -1783,7 +1849,10 @@ impl<'a> ModuleAstIndexer<'a> {
                                     });
                                 }
                             }
-                        } else if let Expr::Call(inner_call) = &*sub.value {
+                        } else if let (Expr::Call(inner_call), false) = (
+                            &*sub.value,
+                            self.current_scope().key_flow.handles_key_error(),
+                        ) {
                             let origin = self.resolve_expr_callee(&inner_call.func);
                             let (line, col) = self.line_col(sub.range.start());
                             self.current_scope_mut().dict_accesses.push(DictAccessSite {
@@ -1837,6 +1906,7 @@ impl<'a> ModuleAstIndexer<'a> {
                     var_dict_keys: BTreeMap::new(),
                     local_functions: BTreeMap::new(),
                     guarded_dict_keys: BTreeSet::new(),
+                    key_flow: KeyFlow::default(),
                     param_names,
                     used_params: BTreeSet::new(),
                     raises: Vec::new(),
@@ -1903,9 +1973,14 @@ impl<'a> ModuleAstIndexer<'a> {
                 self.visit_expr(&yf.value);
             }
             Expr::BoolOp(b) => {
+                // Later operands run only when the earlier ones did not short-circuit.
+                let continues_on = b.op == BoolOp::And;
+                let branch = self.current_scope().key_flow.enter();
                 for v in &b.values {
                     self.visit_expr(v);
+                    self.current_scope_mut().key_flow.assume(v, continues_on);
                 }
+                self.current_scope_mut().key_flow.leave_operand(branch);
             }
             Expr::Named(n) => {
                 self.visit_expr(&n.value);
@@ -1929,7 +2004,8 @@ impl<'a> ModuleAstIndexer<'a> {
                     in_true_branch: true,
                     line,
                 });
-                self.visit_expr(&if_e.body);
+                let known = self.both_outcomes(&if_e.test);
+                self.visit_expr_assuming(&if_e.body, known.0);
                 self.guard_stack.pop();
                 self.guard_stack.push(GuardScope {
                     kind: guard_kind,
@@ -1937,7 +2013,7 @@ impl<'a> ModuleAstIndexer<'a> {
                     in_true_branch: false,
                     line,
                 });
-                self.visit_expr(&if_e.orelse);
+                self.visit_expr_assuming(&if_e.orelse, known.1);
                 self.guard_stack.pop();
             }
             Expr::Dict(d) => {
@@ -1964,43 +2040,27 @@ impl<'a> ModuleAstIndexer<'a> {
                 }
             }
             Expr::ListComp(c) => {
-                for g in &c.generators {
-                    self.visit_expr(&g.iter);
-                    for if_e in &g.ifs {
-                        self.visit_expr(if_e);
-                    }
-                }
+                let branch = self.enter_generators(&c.generators);
                 self.visit_expr(&c.elt);
+                self.current_scope_mut().key_flow.leave(branch);
             }
             Expr::SetComp(c) => {
-                for g in &c.generators {
-                    self.visit_expr(&g.iter);
-                    for if_e in &g.ifs {
-                        self.visit_expr(if_e);
-                    }
-                }
+                let branch = self.enter_generators(&c.generators);
                 self.visit_expr(&c.elt);
+                self.current_scope_mut().key_flow.leave(branch);
             }
             Expr::DictComp(c) => {
-                for g in &c.generators {
-                    self.visit_expr(&g.iter);
-                    for if_e in &g.ifs {
-                        self.visit_expr(if_e);
-                    }
-                }
+                let branch = self.enter_generators(&c.generators);
                 if let Some(k) = &c.key {
                     self.visit_expr(k);
                 }
                 self.visit_expr(&c.value);
+                self.current_scope_mut().key_flow.leave(branch);
             }
             Expr::Generator(c) => {
-                for g in &c.generators {
-                    self.visit_expr(&g.iter);
-                    for if_e in &g.ifs {
-                        self.visit_expr(if_e);
-                    }
-                }
+                let branch = self.enter_generators(&c.generators);
                 self.visit_expr(&c.elt);
+                self.current_scope_mut().key_flow.leave(branch);
             }
             Expr::Compare(cmp) => {
                 for op in &cmp.operands {
@@ -2574,13 +2634,170 @@ impl<'a> ModuleAstIndexer<'a> {
         {
             return true;
         }
-        for g in &self.guard_stack {
-            if expr_guards_dict_key(&g.expr, g.in_true_branch, var_name, key) {
-                return true;
+        self.current_scope().key_flow.guards(var_name, key)
+    }
+
+    /// What a test tells about dict keys when it is true and when it is false.
+    fn both_outcomes(&self, test: &Expr) -> (Fact, Fact) {
+        let flow = &self.current_scope().key_flow;
+        (flow.condition(test, true), flow.condition(test, false))
+    }
+
+    /// Visits a suite that may not run. Returns the state at its end, or `None` when control
+    /// never gets there.
+    fn visit_branch(
+        &mut self,
+        body: &[Stmt],
+        assumed: impl IntoIterator<Item = Fact>,
+    ) -> Option<Outcome> {
+        let asserted = self.guard_stack.len();
+        let branch = self.current_scope().key_flow.enter();
+        for fact in assumed {
+            self.current_scope_mut().key_flow.assume_fact(fact);
+        }
+        for s in body {
+            self.visit_stmt(s);
+        }
+        self.guard_stack.truncate(asserted);
+        let exits = self.suite_exits(body);
+        let outcome = self.current_scope_mut().key_flow.leave(branch);
+        (!exits).then_some(outcome)
+    }
+
+    fn join_branches(&mut self, outcomes: Vec<Option<Outcome>>) {
+        let reachable = outcomes.into_iter().flatten().collect();
+        self.current_scope_mut().key_flow.join(reachable);
+    }
+
+    fn visit_expr_assuming(&mut self, expr: &Expr, fact: Fact) {
+        let branch = self.current_scope().key_flow.enter();
+        self.current_scope_mut().key_flow.assume_fact(fact);
+        self.visit_expr(expr);
+        self.current_scope_mut().key_flow.leave_operand(branch);
+    }
+
+    /// Visits comprehension clauses; the caller visits the element and then leaves the branch.
+    fn enter_generators(&mut self, generators: &[Comprehension]) -> Branch {
+        let branch = self.current_scope().key_flow.enter();
+        for g in generators {
+            self.visit_expr(&g.iter);
+            self.rebind_target(&g.target);
+            for if_e in &g.ifs {
+                self.visit_expr(if_e);
+                self.current_scope_mut().key_flow.assume(if_e, true);
             }
         }
-        false
+        branch
     }
+
+    fn visit_handled_suite(&mut self, body: &[Stmt], handles_key_error: bool) {
+        if handles_key_error {
+            self.current_scope_mut().key_flow.enter_key_error_handler();
+        }
+        for s in body {
+            self.visit_stmt(s);
+        }
+        if handles_key_error {
+            self.current_scope_mut().key_flow.leave_key_error_handler();
+        }
+    }
+
+    fn suppresses_key_error(&self, context_expr: &Expr) -> bool {
+        let Expr::Call(call) = context_expr else {
+            return false;
+        };
+        self.resolve_expr_callee(&call.func) == "contextlib.suppress"
+            && call
+                .arguments
+                .args
+                .iter()
+                .any(|arg| is_key_error_type(&self.resolve_expr_callee(arg)))
+    }
+
+    fn rebind_target(&mut self, target: &Expr) {
+        match target {
+            Expr::Name(n) => self.current_scope_mut().key_flow.rebind(n.id.as_str()),
+            Expr::Tuple(t) => t.elts.iter().for_each(|e| self.rebind_target(e)),
+            Expr::List(l) => l.elts.iter().for_each(|e| self.rebind_target(e)),
+            Expr::Starred(s) => self.rebind_target(&s.value),
+            _ => {}
+        }
+    }
+
+    /// Whether `name` is a parameter that still holds the caller's argument.
+    fn holds_parameter(&self, name: &str) -> bool {
+        let scope = self.current_scope();
+        scope.param_names.contains(name) && !scope.key_flow.is_rebound(name)
+    }
+
+    /// Whether control cannot reach the end of `body`.
+    fn suite_exits(&self, body: &[Stmt]) -> bool {
+        body.iter().any(|stmt| match stmt {
+            Stmt::Return(_) | Stmt::Raise(_) | Stmt::Continue(_) | Stmt::Break(_) => true,
+            Stmt::Expr(e) => matches!(&*e.value, Expr::Call(call) if self.never_returns(call)),
+            Stmt::If(i) => {
+                i.elif_else_clauses.last().is_some_and(|c| c.test.is_none())
+                    && self.suite_exits(&i.body)
+                    && i.elif_else_clauses
+                        .iter()
+                        .all(|c| self.suite_exits(&c.body))
+            }
+            _ => false,
+        })
+    }
+
+    /// Whether `body` calls a function that always raises.
+    fn suite_raises(&self, body: &[Stmt]) -> bool {
+        body.iter().any(|stmt| {
+            matches!(stmt, Stmt::Expr(e) if matches!(&*e.value, Expr::Call(call)
+                if self.raising_functions.contains(&self.resolve_expr_callee(&call.func))))
+        })
+    }
+
+    fn never_returns(&self, call: &ruff_python_ast::ExprCall) -> bool {
+        let callee = self.resolve_expr_callee(&call.func);
+        matches!(
+            callee.as_str(),
+            "sys.exit" | "os._exit" | "exit" | "quit" | "pytest.fail" | "pytest.skip"
+        ) || self.raising_functions.contains(&callee)
+    }
+}
+
+fn catches_key_error(name: &str) -> bool {
+    is_key_error_type(name) || matches!(name, "Exception" | "BaseException")
+}
+
+fn is_key_error_type(name: &str) -> bool {
+    matches!(name, "KeyError" | "LookupError")
+}
+
+/// A plain function whose only way out is an exception: annotated `NoReturn` or `Never`,
+/// or a straight-line body ending in `raise`.
+fn always_raises(func: &StmtFunctionDef) -> bool {
+    if func.is_async || !func.decorator_list.is_empty() {
+        return false;
+    }
+    let annotated = func.returns.as_deref().is_some_and(|ann| {
+        let name = match ann {
+            Expr::Name(n) => n.id.as_str(),
+            Expr::Attribute(a) => a.attr.id.as_str(),
+            _ => return false,
+        };
+        matches!(name, "NoReturn" | "Never")
+    });
+    // A function that yields returns a generator instead of running its body.
+    let runs =
+        |value: &Expr| !any_over_expr(value, |e| e.is_yield_expr() || e.is_yield_from_expr());
+    let straight_line = func.body.split_last().is_some_and(|(last, rest)| {
+        matches!(last, Stmt::Raise(_))
+            && rest.iter().all(|s| match s {
+                Stmt::Assign(a) => runs(&a.value),
+                Stmt::AnnAssign(a) => a.value.as_deref().is_none_or(runs),
+                Stmt::Expr(e) => runs(&e.value),
+                _ => false,
+            })
+    });
+    annotated || straight_line
 }
 
 fn classify_guard(test: &Expr, cond_str: &str) -> GuardKind {
@@ -2842,96 +3059,6 @@ fn is_route_or_cli_decorator(dec: &str) -> bool {
 
 pub fn is_magic_dunder_method(name: &str) -> bool {
     name.len() > 4 && name.starts_with("__") && name.ends_with("__")
-}
-
-fn suite_always_exits(body: &[Stmt]) -> bool {
-    body.last().is_some_and(|stmt| {
-        matches!(
-            stmt,
-            Stmt::Return(_) | Stmt::Raise(_) | Stmt::Continue(_) | Stmt::Break(_)
-        )
-    })
-}
-
-fn contains_guard_subpattern(expr: &str, pat: &str) -> bool {
-    let Some(idx) = expr.find(pat) else {
-        return false;
-    };
-    let before_ok = idx == 0
-        || !expr.as_bytes()[idx - 1].is_ascii_alphanumeric() && expr.as_bytes()[idx - 1] != b'_';
-    let end = idx + pat.len();
-    let after_ok = end >= expr.len()
-        || (!expr.as_bytes()[end].is_ascii_alphanumeric()
-            && expr.as_bytes()[end] != b'_'
-            && expr.as_bytes()[end] != b'.');
-    before_ok && after_ok
-}
-
-fn expr_guards_dict_key(expr_str: &str, in_true_branch: bool, var_name: &str, key: &str) -> bool {
-    let dq_in = format!("\"{key}\" in {var_name}");
-    let sq_in = format!("'{key}' in {var_name}");
-    let dq_not_in = format!("\"{key}\" not in {var_name}");
-    let sq_not_in = format!("'{key}' not in {var_name}");
-    let not_dq_in = format!("not \"{key}\" in {var_name}");
-    let not_sq_in = format!("not '{key}' in {var_name}");
-    let get_dq = format!("{var_name}.get(\"{key}\")");
-    let get_sq = format!("{var_name}.get('{key}')");
-
-    if in_true_branch {
-        if (contains_guard_subpattern(expr_str, &dq_in)
-            && !contains_guard_subpattern(expr_str, &not_dq_in))
-            || (contains_guard_subpattern(expr_str, &sq_in)
-                && !contains_guard_subpattern(expr_str, &not_sq_in))
-            || expr_str.contains(&get_dq)
-            || expr_str.contains(&get_sq)
-        {
-            return true;
-        }
-    } else if contains_guard_subpattern(expr_str, &dq_not_in)
-        || contains_guard_subpattern(expr_str, &sq_not_in)
-        || contains_guard_subpattern(expr_str, &not_dq_in)
-        || contains_guard_subpattern(expr_str, &not_sq_in)
-    {
-        return true;
-    }
-    false
-}
-
-fn extract_negated_dict_key_guards(cond_str: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for part in cond_str.split(" or ") {
-        let trimmed = part.trim().trim_matches(|c| c == '(' || c == ')').trim();
-        if let Some((lhs, rhs)) = trimmed.split_once(" not in ") {
-            let lhs = lhs.trim();
-            let rhs = rhs.trim();
-            let key = lhs
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .or_else(|| lhs.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')));
-            if let Some(k) = key {
-                if !rhs.is_empty() && rhs.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-                    out.push((rhs.to_string(), k.to_string()));
-                }
-            }
-        } else if let Some(rest) = trimmed.strip_prefix("not ") {
-            let rest = rest.trim().trim_matches(|c| c == '(' || c == ')').trim();
-            if let Some((lhs, rhs)) = rest.split_once(" in ") {
-                let lhs = lhs.trim();
-                let rhs = rhs.trim();
-                let key = lhs
-                    .strip_prefix('"')
-                    .and_then(|s| s.strip_suffix('"'))
-                    .or_else(|| lhs.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')));
-                if let Some(k) = key {
-                    if !rhs.is_empty() && rhs.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                    {
-                        out.push((rhs.to_string(), k.to_string()));
-                    }
-                }
-            }
-        }
-    }
-    out
 }
 
 fn is_stub_function_body(body: &[Stmt]) -> bool {

@@ -1,5 +1,6 @@
 pub mod cache;
 pub mod check;
+mod dict_guards;
 mod frameworks;
 pub mod indexer;
 pub mod morph;

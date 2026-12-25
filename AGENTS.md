@@ -15,6 +15,7 @@
 - `src/workspace.rs` — Python workspace & module discovery (`pyproject.toml`, `.pyrx.toml`, `src/` layout, `__init__.py` packages, `SKILL.md` scripts, relative import resolution, `requires-python` inspection).
 - `src/indexer.rs` — Per-module Python AST & control-flow context indexer (`try`/`except`/`finally`, `with`/`async with`, conditional guards, exception raises, resource allocations, dict shapes, env accesses, Python 3.15 PEP 810 `lazy import`, and alpha-renaming AST/CFG skeleton canonicalizer) emitting `megascope::model::ModuleShard`.
 - `src/syntax.rs` — The Python parsing entry point; every module parse goes through it so parser corrections apply everywhere.
+- `src/dict_guards.rs` — Propositional key-presence facts that decide which dict subscripts `src/indexer.rs` records as required.
 - `src/check/` — `pyrx check` engine, `pyrxFingerprint/v1` stable hashes, inline `# pyrx: ignore[...]` / `# pyrex: ignore[...]` suppressions, `.pyrx.toml` per-check severity & CI exit-code configurability (`fail_on`, `fail`), baselines, diff gating, SARIF 2.1.0 / JSON / text reporters, and all 16 checks across Categories A–E (`sprawl.rs`, `reachability.rs`, `exceptions.rs`, `async_conc.rs`, `imports.rs`).
 - `docs/checks/` — Detailed user-facing documentation for all 16 `pyRx` checks (`docs/checks/README.md` and `docs/checks/<check>.md`).
 - `src/morph/mod.rs` — Lossless byte-span CST rewriter (explicit declarative `--rules-json` codemods; no automatic consolidation).
