@@ -196,7 +196,10 @@ fn is_development(file: &str) -> bool {
                 | "benchmark"
                 | "benchmarks"
                 | "conftest"
+                | "sandbox"
         ) || part.starts_with("test_")
+            || part.ends_with("_demo")
+            || part.ends_with("_example")
     })
 }
 
@@ -915,11 +918,14 @@ fn settings_variable(program: &Program, classes: &[String], field: &str, value: 
 /// `if SECRET == "changeme": raise ...`: each literal with the name compared to it.
 struct Rejected<'a> {
     comparisons: BTreeSet<(&'a str, String)>,
+    /// Functions that return early instead. This protects only the code after it.
+    returns: BTreeSet<(&'a str, &'a str, String)>,
 }
 
 impl<'a> Rejected<'a> {
     fn new(program: &'a Program<'a>) -> Self {
         let mut comparisons = BTreeSet::new();
+        let mut returns = BTreeSet::new();
         // Names passed to each parameter.
         let mut arguments: BTreeMap<(&str, &str), BTreeSet<String>> = BTreeMap::new();
         for scope in program.scopes() {
@@ -960,17 +966,26 @@ impl<'a> Rejected<'a> {
                                     holds(program, scope, test, name, literal) == Some(true)
                                 })
                             });
-                            if taken.is_some_and(|(_, suite)| refuses(program, scope, suite, key)) {
+                            let Some((_, suite)) = taken else { continue };
+                            if refuses(program, scope, suite, key) {
                                 let names = known_as(program, scope, key, &arguments);
                                 let names = names.into_iter().map(|name| (literal, name));
                                 comparisons.extend(names);
+                            } else if let (Some(function), Some(Stmt::Return(_))) =
+                                (scope.function, suite.last())
+                            {
+                                let names = identity(program, scope, key);
+                                returns.extend(names.map(|name| (&*function.qname, literal, name)));
                             }
                         }
                     }
                 }
             });
         }
-        Self { comparisons }
+        Self {
+            comparisons,
+            returns,
+        }
     }
 
     /// Whether a comparison of the variable, or of a name on the way from the default to
@@ -984,9 +999,17 @@ impl<'a> Rejected<'a> {
             let targets = assigned.iter().filter(|(_, value)| value == expr);
             names.extend(targets.map(|(name, _)| owned_by(*scope, name)));
         }
-        names
-            .into_iter()
-            .any(|name| self.comparisons.contains(&(fallback.literal, name)))
+        let functions = fallback
+            .steps
+            .iter()
+            .filter_map(|(_, scope)| scope.function);
+        let functions = BTreeSet::from_iter(functions.map(|function| &*function.qname));
+        names.into_iter().any(|name| {
+            functions.iter().any(|function| {
+                self.returns
+                    .contains(&(*function, fallback.literal, name.clone()))
+            }) || self.comparisons.contains(&(fallback.literal, name))
+        })
     }
 }
 

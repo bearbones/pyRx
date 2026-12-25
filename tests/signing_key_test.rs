@@ -296,6 +296,14 @@ fn a_comparison_only_excuses_the_key_that_it_refuses() {
 }
 
 #[test]
+fn an_early_return_protects_its_own_function() {
+    let guard = "def issue(user):\n    if SECRET == 'super_secret':\n        return None\n";
+    assert_eq!(count(&JWT.replace("def issue(user):\n", guard)), 0);
+    let elsewhere = format!("{JWT}{}", guard.replace("issue", "other"));
+    assert_eq!(count(&elsewhere), 1);
+}
+
+#[test]
 fn a_comparison_in_another_module_must_name_the_same_key() {
     let other = "SECRET = 'ok'\nif SECRET == 'super_secret':\n    raise RuntimeError()\n";
     assert_eq!(findings(&[("app.py", JWT), ("other.py", other)]).len(), 1);
