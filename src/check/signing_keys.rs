@@ -1,6 +1,6 @@
 //! Signing keys that fall back to a string literal from the source code.
 use super::evidence::EvidenceStep;
-use super::source::{self, Module, suites};
+use super::source::{self, Module, dotted};
 use super::syntax::{
     Class, Program, Scope, argument, calls, expressions, for_each_stmt, keyword, string_literal,
     subexpressions,
@@ -66,7 +66,7 @@ fn findings<'a>(program: &'a Program<'a>, severity: CheckSeverity) -> Vec<Findin
         for key in signing_keys(program, scope) {
             for fallback in fallbacks(program, key.value) {
                 let file = &fallback.scope.module.file;
-                if is_development(file) || rejected.refuses(&fallback) {
+                if is_development(file) || rejected.refuses(program, &fallback) {
                     continue;
                 }
                 let (line, column) = fallback.scope.module.position(fallback.at);
@@ -204,7 +204,8 @@ fn is_development(file: &str) -> bool {
 fn signing_keys<'a>(program: &'a Program<'a>, scope: Scope<'a>) -> Vec<Key<'a>> {
     let mut keys = Vec::new();
     let mut bodies = vec![(scope.body(), None)];
-    let mut settings: BTreeMap<&str, (&str, Vec<&Expr>)> = BTreeMap::new();
+    // Values by the application that they are assigned to.
+    let mut settings: BTreeMap<Option<String>, (&str, Vec<&Expr>)> = BTreeMap::new();
     for_each_stmt(scope.body(), &mut |stmt| {
         if let Stmt::ClassDef(def) = stmt {
             keys.extend(class_keys(program, scope, def));
@@ -220,8 +221,14 @@ fn signing_keys<'a>(program: &'a Program<'a>, scope: Scope<'a>) -> Vec<Key<'a>> 
         };
         for target in targets {
             if let Some(name) = framework_key(program, scope, target) {
-                let target = scope.module.text_of(target);
-                let (_, values) = settings.entry(target).or_insert((name, Vec::new()));
+                // `app.config["SECRET_KEY"]` and `app.secret_key` are the same setting.
+                let owner = match target {
+                    Expr::Attribute(attr) => dotted(&attr.value),
+                    Expr::Subscript(item) => dotted(&item.value)
+                        .map(|config| config.trim_end_matches(".config").to_string()),
+                    _ => None,
+                };
+                let (_, values) = settings.entry(owner).or_insert((name, Vec::new()));
                 values.push(value);
             }
         }
@@ -233,7 +240,13 @@ fn signing_keys<'a>(program: &'a Program<'a>, scope: Scope<'a>) -> Vec<Key<'a>> 
     for (body, class) in bodies {
         for expr in expressions(body) {
             let Expr::Call(call) = expr else { continue };
-            keys.extend(config_object_key(program, scope, expr, call));
+            for value in config_object_keys(program, scope, call) {
+                keys.push(Key {
+                    value,
+                    api: "Flask's SECRET_KEY".to_string(),
+                    given: (expr, scope),
+                });
+            }
             let Some((key, api)) = call_key(program, scope, call) else {
                 continue;
             };
@@ -242,7 +255,11 @@ fn signing_keys<'a>(program: &'a Program<'a>, scope: Scope<'a>) -> Vec<Key<'a>> 
                 (Expr::Name(name), Some(def)) => class_attribute(def, name.id.as_str()),
                 _ => None,
             };
-            keys.push(Key::new(own.unwrap_or(key), scope, api));
+            keys.push(Key {
+                value: (own.unwrap_or(key), scope),
+                api,
+                given: (key, scope),
+            });
         }
     }
     keys
@@ -343,19 +360,32 @@ fn named_values<'a>(program: &'a Program<'a>, scope: Scope<'a>, expr: &Expr) -> 
         let values = reaching(values, at, is_same_scope.then(|| expr.range()));
         return values.into_iter().map(|value| (value, at)).collect();
     }
+    let read = scope
+        .function
+        .is_none()
+        .then(|| (scope.module, expr.range()));
     let name = program.resolve(scope, expr);
-    let constants = name.and_then(|name| program.constant(&name));
+    name.map_or(Vec::new(), |name| constant_values(program, &name, read))
+}
+
+/// Values that a module-level name may have at a position in a module, or once its
+/// module has run.
+fn constant_values<'a>(
+    program: &'a Program<'a>,
+    name: &str,
+    read: Option<(&Module, TextRange)>,
+) -> Vec<Value<'a>> {
     // Files of two source roots may define the same module.
     let mut by_file: BTreeMap<&str, (Scope, Vec<&Expr>)> = BTreeMap::new();
-    for constant in constants.unwrap_or_default() {
+    for constant in program.constant(name).unwrap_or_default() {
         let (value, at) = at_module(constant);
         let (_, values) = by_file.entry(&at.module.file).or_insert((at, Vec::new()));
         values.push(value);
     }
     let mut found = Vec::new();
     for (at, values) in by_file.into_values() {
-        let is_same_scope = scope.function.is_none() && scope.module.file == at.module.file;
-        let values = reaching(&values, at, is_same_scope.then(|| expr.range()));
+        let read = read.filter(|(module, _)| module.file == at.module.file);
+        let values = reaching(&values, at, read.map(|(_, range)| range));
         found.extend(values.into_iter().map(|value| (value, at)));
     }
     found
@@ -403,20 +433,20 @@ fn reaching<'a>(values: &[&'a Expr], scope: Scope<'a>, read: Option<TextRange>) 
 
 /// `SECRET_KEY` of the class or module that `app.config.from_object(...)` loads. The
 /// object may be a parameter with a default, as in `create_app(config=Config)`.
-fn config_object_key<'a>(
+fn config_object_keys<'a>(
     program: &'a Program<'a>,
     scope: Scope<'a>,
-    whole: &'a Expr,
     call: &'a ExprCall,
-) -> Option<Key<'a>> {
+) -> Vec<Value<'a>> {
     let Expr::Attribute(method) = &*call.func else {
-        return None;
+        return Vec::new();
     };
     if method.attr.as_str() != "from_object" || !is_flask_config(program, scope, &method.value) {
-        return None;
+        return Vec::new();
     }
-    let given = (whole, scope);
-    let object = call.arguments.args.first()?;
+    let Some(object) = call.arguments.args.first() else {
+        return Vec::new();
+    };
     let default = scope.function.and_then(|function| {
         let Expr::Name(name) = object else {
             return None;
@@ -432,23 +462,25 @@ fn config_object_key<'a>(
         _ => (object, scope),
     };
     let name = match string_literal(object) {
-        Some(path) => program.canonical(path),
-        None => program.resolve(at, object)?,
+        Some(path) => Some(program.canonical(path)),
+        None => program.resolve(at, object),
     };
-    let key = |value| Key {
-        value,
-        api: "Flask's SECRET_KEY".to_string(),
-        given,
+    let Some(name) = name else {
+        return Vec::new();
     };
-    let assigned = program.constant(&format!("{name}.SECRET_KEY"));
-    if let Some(last) = assigned.and_then(<[_]>::last) {
-        return Some(key(at_module(last)));
+    let assigned = constant_values(program, &format!("{name}.SECRET_KEY"), None);
+    if !assigned.is_empty() {
+        return assigned;
     }
-    program.ancestors(&name).iter().find_map(|class| {
-        let Class { def, module } = program.classes.get(class)?;
+    let ancestors = program.ancestors(&name);
+    let mut classes = ancestors
+        .iter()
+        .filter_map(|name| program.classes.get(name));
+    let value = classes.find_map(|Class { def, module }| {
         let value = class_attribute(def, "SECRET_KEY")?;
-        Some(key(at_module(&(value, module))))
-    })
+        Some(at_module(&(value, module)))
+    });
+    value.into_iter().collect()
 }
 
 /// Flask and Django settings that sign sessions and tokens.
@@ -660,6 +692,12 @@ fn called<'a>(
         return Origin::Values(Vec::new());
     };
     if let Some((name, default)) = environment_read(program, scope, &callee, call) {
+        let is_computed = default.is_some_and(|default| {
+            string_literal(default).is_none() && is_never_empty(program, scope, default)
+        });
+        if is_computed {
+            return Origin::Values(Vec::new());
+        }
         return Origin::Variable {
             name: name.to_string(),
             default: default
@@ -883,7 +921,7 @@ impl<'a> Rejected<'a> {
     fn new(program: &'a Program<'a>) -> Self {
         let mut comparisons = BTreeSet::new();
         // Names passed to each parameter.
-        let mut arguments: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
+        let mut arguments: BTreeMap<(&str, &str), BTreeSet<String>> = BTreeMap::new();
         for scope in program.scopes() {
             for call in calls(scope) {
                 let Some((callee, bound)) = program.run_by(scope, call) else {
@@ -891,14 +929,17 @@ impl<'a> Rejected<'a> {
                 };
                 for (param, value) in bound {
                     let names = arguments.entry((&callee.qname, param)).or_default();
-                    names.extend(last_name(value));
+                    names.extend(identity(program, scope, value));
                 }
             }
         }
         for scope in program.scopes() {
             for_each_stmt(scope.body(), &mut |stmt| {
                 let Stmt::If(branch) = stmt else { return };
-                for expr in subexpressions(&branch.test) {
+                let others = branch.elif_else_clauses.iter();
+                let others = others.filter_map(|clause| clause.test.as_ref());
+                let tests = std::iter::once(&*branch.test).chain(others);
+                for expr in tests.flat_map(subexpressions) {
                     let Expr::Compare(compare) = expr else {
                         continue;
                     };
@@ -908,15 +949,19 @@ impl<'a> Rejected<'a> {
                     for (key, other) in [(left, right), (right, left)] {
                         let Some(name) = last_name(key) else { continue };
                         for literal in literals(program, scope, other) {
-                            let holds = |expr: &Expr| holds(program, scope, expr, name, literal);
-                            let suites = suites(stmt);
-                            let taken = match holds(&branch.test) {
-                                Some(true) => suites.first(),
-                                Some(false) => suites.get(1),
-                                None => None,
-                            };
-                            if taken.is_some_and(|suite| refuses(program, scope, suite, name)) {
-                                let names = known_as(program, scope, key, name, &arguments);
+                            // The first branch whose condition the default does not fail.
+                            let clauses = branch.elif_else_clauses.iter();
+                            let clauses =
+                                clauses.map(|clause| (clause.test.as_ref(), &clause.body));
+                            let mut clauses =
+                                std::iter::once((Some(&*branch.test), &branch.body)).chain(clauses);
+                            let taken = clauses.find(|(test, _)| {
+                                test.is_none_or(|test| {
+                                    holds(program, scope, test, name, literal) == Some(true)
+                                })
+                            });
+                            if taken.is_some_and(|(_, suite)| refuses(program, scope, suite, key)) {
+                                let names = known_as(program, scope, key, &arguments);
                                 let names = names.into_iter().map(|name| (literal, name));
                                 comparisons.extend(names);
                             }
@@ -930,14 +975,14 @@ impl<'a> Rejected<'a> {
 
     /// Whether a comparison of the variable, or of a name on the way from the default to
     /// the signing API, refuses the default.
-    fn refuses(&self, fallback: &Fallback) -> bool {
-        let mut names = vec![fallback.variable.to_ascii_lowercase()];
+    fn refuses(&self, program: &'a Program<'a>, fallback: &Fallback<'a>) -> bool {
+        let mut names = vec![format!(".{}", fallback.variable)];
         for (expr, scope) in &fallback.steps {
-            names.extend(last_name(expr).map(str::to_ascii_lowercase));
+            names.extend(identity(program, *scope, expr));
             // The name that the default is assigned to.
             let assigned = super::syntax::assignments(scope.body());
             let targets = assigned.iter().filter(|(_, value)| value == expr);
-            names.extend(targets.map(|(name, _)| name.to_ascii_lowercase()));
+            names.extend(targets.map(|(name, _)| owned_by(*scope, name)));
         }
         names
             .into_iter()
@@ -945,38 +990,61 @@ impl<'a> Rejected<'a> {
     }
 }
 
-/// Names of the keys that `expr`, which ends in `name`, may stand for: the arguments of
-/// a parameter, or the field that a pydantic validator checks.
-fn known_as(
-    program: &Program,
-    scope: Scope,
-    expr: &Expr,
-    name: &str,
-    arguments: &BTreeMap<(&str, &str), BTreeSet<&str>>,
-) -> Vec<String> {
-    let function = scope.function.filter(|function| {
+/// Name of a key that is the same wherever the key is used: a qualified name, or the
+/// attribute or item alone if its object is unknown.
+fn identity<'a>(program: &'a Program<'a>, scope: Scope<'a>, expr: &'a Expr) -> Option<String> {
+    if let Expr::Name(name) = expr {
+        let name = name.id.as_str();
+        if let Some((_, at)) = program.local_values(scope, name) {
+            return Some(owned_by(at, name));
+        }
+    }
+    let resolved = program.resolve(scope, expr);
+    let constant = resolved.filter(|name| program.constant(name).is_some());
+    constant.or_else(|| last_name(expr).map(|name| format!(".{name}")))
+}
+
+fn owned_by(scope: Scope, name: &str) -> String {
+    match scope.function {
+        Some(function) => format!("{}.{name}", function.qname),
+        None => format!("{}.{name}", scope.module.name),
+    }
+}
+
+fn is_parameter(scope: Scope, expr: &Expr) -> bool {
+    scope.function.is_some_and(|function| {
         let mut params = function.def.parameters.iter();
-        expr.is_name_expr() && params.any(|param| param.name().as_str() == name)
-    });
-    let Some(function) = function else {
-        return vec![name.to_ascii_lowercase()];
+        expr.as_name_expr()
+            .is_some_and(|name| params.any(|param| param.name().as_str() == name.id.as_str()))
+    })
+}
+
+/// Names of the keys that `expr` may stand for. A parameter stands for its arguments, and
+/// for the field that a pydantic validator checks.
+fn known_as<'a>(
+    program: &'a Program<'a>,
+    scope: Scope<'a>,
+    expr: &'a Expr,
+    arguments: &BTreeMap<(&str, &str), BTreeSet<String>>,
+) -> BTreeSet<String> {
+    let mut names = BTreeSet::from_iter(identity(program, scope, expr));
+    let (Some(function), true, Some(name)) =
+        (scope.function, is_parameter(scope, expr), last_name(expr))
+    else {
+        return names;
     };
-    let mut names = BTreeSet::new();
     for decorator in &function.def.decorator_list {
         if let Expr::Call(call) = &decorator.expression {
             let decorated = program.resolve(function.enclosing(program), &call.func);
             if decorated.is_some_and(|name| name.ends_with("validator")) {
-                names.extend(call.arguments.args.iter().filter_map(string_literal));
+                let fields = call.arguments.args.iter().filter_map(string_literal);
+                names.extend(fields.map(|field| format!(".{field}")));
             }
         }
     }
-    names.extend(
-        arguments
-            .get(&(function.qname.as_str(), name))
-            .into_iter()
-            .flatten(),
-    );
-    names.into_iter().map(str::to_ascii_lowercase).collect()
+    let passed = arguments.get(&(function.qname.as_str(), name));
+    names.extend(passed.into_iter().flatten().cloned());
+    names
 }
 
 /// Value of a condition when the key `name` has the value `literal`. Other parts of an
@@ -1021,14 +1089,15 @@ fn holds(program: &Program, scope: Scope, test: &Expr, name: &str, literal: &str
     }
 }
 
-/// Whether a suite raises, exits or assigns a new value to the key.
-fn refuses(program: &Program, scope: Scope, suite: &[Stmt], key: &str) -> bool {
+/// Whether a suite raises, exits or assigns a new value to the key. A new value for a
+/// parameter does not change the key of the caller.
+fn refuses(program: &Program, scope: Scope, suite: &[Stmt], key: &Expr) -> bool {
     suite.iter().any(|stmt| match stmt {
         Stmt::Raise(_) => true,
-        Stmt::Assign(assign) => assign
-            .targets
-            .iter()
-            .any(|target| last_name(target) == Some(key)),
+        Stmt::Assign(assign) => {
+            let mut targets = assign.targets.iter();
+            !is_parameter(scope, key) && targets.any(|target| last_name(target) == last_name(key))
+        }
         Stmt::Expr(expr) => matches!(&*expr.value, Expr::Call(call) if matches!(
             program.resolve(scope, &call.func).as_deref(),
             Some("sys.exit" | "exit" | "os._exit")

@@ -281,15 +281,29 @@ fn a_comparison_only_excuses_the_key_that_it_refuses() {
         "if SECRET != 'super_secret':\n    raise RuntimeError()\n",
         "if not (SECRET == 'super_secret'):\n    raise RuntimeError()\n",
         "def check(value):\n    if value == 'super_secret':\n        raise RuntimeError()\ncheck(MODE)\n",
+        "def check(value):\n    if value == 'super_secret':\n        value = 'other'\ncheck(SECRET)\n",
     ] {
         assert_eq!(count(&format!("{JWT}{unrelated}")), 1, "{unrelated}");
     }
     for refused in [
         "if SECRET != 'super_secret':\n    pass\nelse:\n    raise RuntimeError()\n",
+        "if not SECRET:\n    pass\nelif SECRET == 'super_secret':\n    raise RuntimeError()\n",
         "if MODE == 'production' and SECRET == 'super_secret':\n    raise RuntimeError()\n",
         "def check(value):\n    if value == 'super_secret':\n        raise RuntimeError()\ncheck(SECRET)\n",
     ] {
         assert_eq!(count(&format!("{JWT}{refused}")), 0, "{refused}");
+    }
+}
+
+#[test]
+fn a_comparison_in_another_module_must_name_the_same_key() {
+    let other = "SECRET = 'ok'\nif SECRET == 'super_secret':\n    raise RuntimeError()\n";
+    assert_eq!(findings(&[("app.py", JWT), ("other.py", other)]).len(), 1);
+    for main in [
+        "import app\nif app.SECRET == 'super_secret':\n    raise RuntimeError()\n",
+        "from app import SECRET as KEY\nif KEY == 'super_secret':\n    raise RuntimeError()\n",
+    ] {
+        assert_eq!(findings(&[("app.py", JWT), ("main.py", main)]).len(), 0);
     }
 }
 
@@ -317,6 +331,7 @@ fn only_values_that_reach_the_key_count() {
         ("os.getenv(key='K', default='text')", 1),
         ("os.getenv('K')\nSECRET = SECRET or 'text'", 1),
         ("os.environ['K'] or 'text'", 0),
+        ("os.getenv('K', secrets.token_hex(32)) or 'text'", 0),
     ] {
         let source = JWT.replace("os.getenv('JWT_SECRET', 'super_secret')", key);
         assert_eq!(count(&source), expected, "{key}");
@@ -487,6 +502,14 @@ SECRET_KEY = os.getenv('K', 'text')
 SECRET_KEY = os.environ['REAL_KEY']
 ";
     assert_eq!(findings(&[("settings.py", django)]).len(), 0);
+    let flask = "
+import os
+from flask import Flask
+app = Flask(__name__)
+app.secret_key = os.getenv('K', 'text')
+app.config['SECRET_KEY'] = os.environ['REAL_KEY']
+";
+    assert_eq!(count(flask), 0);
 }
 
 #[test]
