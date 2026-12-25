@@ -271,3 +271,168 @@ def strategy():
 ";
     assert_eq!(count(source), 2);
 }
+
+#[test]
+fn a_comparison_only_excuses_the_key_that_it_refuses() {
+    for unrelated in [
+        "if SECRET is None:\n    raise RuntimeError()\n",
+        "if MODE == 'super_secret':\n    raise RuntimeError()\n",
+        "if SECRET == 'super_secret':\n    MODE = 'unsafe'\n",
+        "if SECRET != 'super_secret':\n    raise RuntimeError()\n",
+    ] {
+        assert_eq!(count(&format!("{JWT}{unrelated}")), 1, "{unrelated}");
+    }
+    let refused = "if SECRET != 'super_secret':\n    pass\nelse:\n    raise RuntimeError()\n";
+    assert_eq!(count(&format!("{JWT}{refused}")), 0);
+}
+
+#[test]
+fn every_reachable_default_is_reported() {
+    let source = JWT.replace(
+        "os.getenv('JWT_SECRET', 'super_secret')",
+        "os.getenv('A', 'first') if NEW else os.getenv('B', 'second')",
+    );
+    let found = findings(&[("app.py", &source)]);
+    assert_eq!(found.len(), 2, "{found:?}");
+}
+
+#[test]
+fn only_values_that_reach_the_key_count() {
+    for (key, expected) in [
+        ("os.getenv('K', 'text')\nSECRET = os.environ['REAL_KEY']", 0),
+        (
+            "os.getenv('K', 'text')\nif NEW:\n    SECRET = os.environ['REAL_KEY']",
+            1,
+        ),
+        ("os.getenv('K') or secrets.token_hex(32) or 'text'", 0),
+        ("'fixed' or os.getenv('K', 'text')", 0),
+        ("os.getenv('K') or load() or 'text'", 1),
+        ("os.getenv(key='K', default='text')", 1),
+    ] {
+        let source = JWT.replace("os.getenv('JWT_SECRET', 'super_secret')", key);
+        assert_eq!(count(&source), expected, "{key}");
+    }
+    let later = "
+import os
+import jwt
+def issue(user):
+    key = os.environ['REAL_KEY']
+    token = jwt.encode({'sub': user}, key)
+    key = os.getenv('K', 'text')
+    return token, key
+";
+    assert_eq!(count(later), 0);
+}
+
+#[test]
+fn evidence_covers_the_whole_path_of_the_key() {
+    let source = "
+import os
+import jwt
+SECRET = os.getenv('JWT_SECRET', 'super_secret')
+class Tokens:
+    def key(self):
+        return SECRET
+    def issue(self, user):
+        return jwt.encode({'sub': user}, self.key())
+";
+    let found = findings(&[("app.py", source)]);
+    let lines = Vec::from_iter(found[0].evidence.iter().map(|step| step.line));
+    assert_eq!((found[0].line, lines), (4, vec![7, 9]));
+
+    let settings = "import os\nSECRET_KEY = os.getenv('K', 'text')\n";
+    let app = "
+from flask import Flask
+app = Flask(__name__)
+app.config.from_object('settings')
+";
+    let found = findings(&[("settings.py", settings), ("app.py", app)]);
+    let last = found[0].evidence.last().unwrap();
+    assert_eq!((last.file.as_str(), last.line), ("app.py", 4));
+}
+
+#[test]
+fn verification_without_a_shared_secret_is_not_reported() {
+    let decode = |options: &str| {
+        let call = format!("jwt.decode(user, SECRET, {options})");
+        count(&JWT.replace(
+            "jwt.encode({'sub': user}, SECRET, algorithm='HS256')",
+            &call,
+        ))
+    };
+    assert_eq!(decode("algorithms=['HS256']"), 1);
+    assert_eq!(decode("algorithms=ALGORITHMS"), 1);
+    assert_eq!(decode("algorithms=['RS256', 'ES256']"), 0);
+    assert_eq!(decode("options={'verify_signature': False}"), 0);
+}
+
+#[test]
+fn signing_in_factories_and_class_bodies_is_covered() {
+    let source = "
+import os
+from fastapi import FastAPI
+from starlette.middleware.sessions import SessionMiddleware
+def create_app():
+    app = FastAPI()
+    app.add_middleware(SessionMiddleware, secret_key=os.getenv('K', 'text'))
+    return app
+";
+    assert_eq!(count(source), 1);
+    let source = "
+import os
+from itsdangerous import Signer
+class Links:
+    KEY = os.getenv('K', 'text')
+    signer = Signer(KEY)
+";
+    assert_eq!(count(source), 1);
+}
+
+#[test]
+fn settings_fields_name_their_variable_and_yield_to_arguments() {
+    let settings = |fields: &str, made: &str| {
+        let source = format!(
+            "
+import os
+import jwt
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+class Settings(BaseSettings):
+    {fields}
+settings = {made}
+def issue(user):
+    return jwt.encode({{'sub': user}}, settings.secret)
+"
+        );
+        let found = findings(&[("app.py", &source)]);
+        found.first().map(|finding| finding.message.clone())
+    };
+    let prefixed = "model_config = SettingsConfigDict(env_prefix='APP_')\n    secret: str = 'text'";
+    let message = settings(prefixed, "Settings()").unwrap();
+    assert!(message.contains("'APP_SECRET'"), "{message}");
+    let aliased = "secret: str = Field('text', validation_alias='SIGNING_KEY')";
+    let message = settings(aliased, "Settings()").unwrap();
+    assert!(message.contains("'SIGNING_KEY'"), "{message}");
+    let given = "Settings(secret=os.environ['REAL_KEY'])";
+    assert_eq!(settings("secret: str = 'text'", given), None);
+}
+
+#[test]
+fn annotated_assignments_count() {
+    let source = "
+import os
+import jwt
+class Tokens:
+    def __init__(self):
+        self.secret: str = os.getenv('K', 'text')
+    def issue(self, user):
+        return jwt.encode({'sub': user}, self.secret)
+";
+    assert_eq!(count(source), 1);
+    let django = "
+import os
+INSTALLED_APPS = []
+SECRET_KEY: str = os.getenv('K', 'text')
+";
+    assert_eq!(findings(&[("settings.py", django)]).len(), 1);
+}

@@ -446,25 +446,34 @@ fn local_bindings(def: &StmtFunctionDef) -> (BTreeMap<&str, Vec<&Expr>>, Assigne
     (locals, globals)
 }
 
+/// Collects expressions without entering nested functions or classes.
+struct Collect<'a>(Vec<&'a Expr>);
+impl<'a> Visitor<'a> for Collect<'a> {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        if !matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
+            walk_stmt(self, stmt);
+        }
+    }
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        self.0.push(expr);
+        walk_expr(self, expr);
+    }
+}
+
 /// Every expression evaluated by the statements of one scope, outermost first.
 /// Lambda bodies are included; nested functions and classes are not.
 pub(super) fn expressions(body: &[Stmt]) -> Vec<&Expr> {
-    struct Collect<'a>(Vec<&'a Expr>);
-    impl<'a> Visitor<'a> for Collect<'a> {
-        fn visit_stmt(&mut self, stmt: &'a Stmt) {
-            if !matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
-                walk_stmt(self, stmt);
-            }
-        }
-        fn visit_expr(&mut self, expr: &'a Expr) {
-            self.0.push(expr);
-            walk_expr(self, expr);
-        }
-    }
     let mut collect = Collect(Vec::new());
     for stmt in body {
         collect.visit_stmt(stmt);
     }
+    collect.0
+}
+
+/// `expr` and every expression inside it, outermost first.
+pub(super) fn subexpressions(expr: &Expr) -> Vec<&Expr> {
+    let mut collect = Collect(Vec::new());
+    collect.visit_expr(expr);
     collect.0
 }
 

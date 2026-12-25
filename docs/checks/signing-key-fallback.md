@@ -8,7 +8,7 @@
 
 Reports an environment variable with a string default when that default becomes the key of a signing API. A deployment that does not set the variable still starts, and anyone who can read the source can forge its tokens, sessions or webhook signatures.
 
-The key is followed through module constants, imports, local variables, functions that return it, `self` attributes and Pydantic `BaseSettings` fields. A finding is placed on the default and lists every place that signs with it.
+The key is followed through module constants, imports, local variables, functions that return it, methods of `self`, `self` attributes and Pydantic `BaseSettings` fields. A finding is placed on the default. Its evidence lists the places that sign with it and the expressions that hand the key on.
 
 Signing APIs:
 
@@ -16,7 +16,7 @@ Signing APIs:
 - `hmac.new`, `hmac.digest`, `cryptography.fernet.Fernet`
 - `itsdangerous` serializers and signers, Starlette `SessionMiddleware`
 - `fastapi_users` `JWTStrategy` and the token secrets of a `BaseUserManager`
-- Flask `secret_key` / `config["SECRET_KEY"]`, and `SECRET_KEY` in a Django settings module
+- Flask `secret_key`, `config["SECRET_KEY"]` and `config.from_object(...)`, and `SECRET_KEY` in a Django settings module
 
 ## Example
 
@@ -39,7 +39,9 @@ SECRET = os.environ["JWT_SECRET"]
 ## What It Leaves Out
 
 - Empty defaults, and defaults computed at run time such as `secrets.token_hex()`.
-- A default that the program compares against before it raises, exits or replaces the key.
+- A default that the program compares with the key before it raises, exits or replaces the key.
+- Assignments that a later one in the same scope always overwrites.
+- Verification calls that name only asymmetric algorithms or turn verification off.
 - Files under a test, example, sample, demo, docs, benchmark, CI, `dev` or `local` path.
 - Keys written directly in the source without an environment read, and keys that reach the API through a function parameter.
 
