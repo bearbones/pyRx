@@ -1,5 +1,6 @@
 //! Keep findings whose causes can be affected by a patch, even when their primary location is unchanged.
 use super::Finding;
+use super::receive_buffers::Families;
 use crate::graph::ProgramIndex;
 use crate::model::EntityKind;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -8,6 +9,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 pub struct PatchImpact {
     symbols: BTreeSet<String>,
     modules: BTreeSet<String>,
+    /// Changed classes with their base classes and subclasses.
+    families: BTreeSet<String>,
 }
 
 impl PatchImpact {
@@ -25,6 +28,13 @@ impl PatchImpact {
                 }
             }
         }
+        let families = Families::new(index);
+        impact.families = impact
+            .symbols
+            .iter()
+            .filter(|symbol| families.contains(symbol))
+            .flat_map(|class| families.of(class))
+            .collect();
         let mut queue: VecDeque<_> = impact.symbols.iter().cloned().collect();
         while let Some(symbol) = queue.pop_front() {
             for edge in index.effective_callers(&symbol) {
@@ -51,6 +61,12 @@ impl PatchImpact {
     pub fn contains(&self, finding: &Finding, index: &ProgramIndex) -> bool {
         if self.symbols.contains(&finding.scope)
             || finding.entities.iter().any(|s| self.symbols.contains(s))
+        {
+            return true;
+        }
+        // The limit of a buffer can be in a related class.
+        if finding.check == super::receive_buffers::CHECK
+            && finding.entities.iter().any(|s| self.families.contains(s))
         {
             return true;
         }

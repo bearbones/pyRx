@@ -39,6 +39,15 @@ impl Sources {
     /// Each source must still match its indexed hash. Files that changed or cannot be
     /// read are reported as unavailable instead of being checked against a stale index.
     pub fn load(index: &ProgramIndex, relevant: impl Fn(&str) -> bool + Sync) -> Self {
+        Self::load_files(index, |_| true, relevant)
+    }
+
+    /// Like `load`, but reads only the files that `selected` accepts.
+    pub fn load_files(
+        index: &ProgramIndex,
+        selected: impl Fn(&str) -> bool + Sync,
+        relevant: impl Fn(&str) -> bool + Sync,
+    ) -> Self {
         let root = Path::new(&index.meta.project_root);
         let loaded: Vec<_> = index
             .shards
@@ -46,6 +55,7 @@ impl Sources {
             .filter(|shard| {
                 shard.outcome == ParseOutcome::Indexed
                     && !is_test_path(&shard.file, &shard.module_name)
+                    && selected(&shard.file)
             })
             .filter_map(|shard| {
                 let fail = |detail: String| Some(Err((shard.file.clone(), detail)));

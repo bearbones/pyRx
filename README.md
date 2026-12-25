@@ -69,7 +69,7 @@ pyrx megascope diff --before old.pyrx --after new.pyrx --impact --pretty
 # Run all default checks
 pyrx check --project .
 
-# Run all 17 checks and emit SARIF 2.1.0
+# Run all 18 checks and emit SARIF 2.1.0
 pyrx check --project . --checks all --format sarif --output results.sarif
 
 # Control CI exit codes globally or per-check via .pyrx.toml
@@ -84,7 +84,7 @@ pyrx check --project . --write-baseline .pyrx-baseline.json
 pyrx check --project . --baseline .pyrx-baseline.json --patch-file pr.diff
 ```
 
-#### All 17 Checks Across 5 Categories ([Full Documentation Index](docs/checks/README.md))
+#### All 18 Checks Across 5 Categories ([Full Documentation Index](docs/checks/README.md))
 - **Category A — Anti-Sprawl & LLM Consolidation**:
   - [`semantic-clone`](docs/checks/semantic-clone.md): Informational similarity candidates across modules; matching skeletons do not establish equivalent behavior (`semantic-clone.min_statements = 5`).
   - [`schema-drift`](docs/checks/schema-drift.md): Parallel `@dataclass`, `TypedDict`, `NamedTuple`, or Pydantic `BaseModel` schemas with overlapping or conflicting field types.
@@ -101,6 +101,7 @@ pyrx check --project . --baseline .pyrx-baseline.json --patch-file pr.diff
 - **Category D — Async, Concurrency & Resource Lifetimes**:
   - [`blocking-in-async`](docs/checks/blocking-in-async.md): `async def` coroutines transitively calling blocking I/O, `subprocess`, or `time.sleep`, with concrete non-blocking replacement examples.
   - [`stalled-read-loop`](docs/checks/stalled-read-loop.md): `while` loops over a file or socket that never end once the input has no more data.
+  - [`unbounded-receive-buffer`](docs/checks/unbounded-receive-buffer.md): `data_received` / `dataReceived` callbacks that add data to an attribute without a length limit.
   - [`lock-order-inversion`](docs/checks/lock-order-inversion.md): Interprocedural lock acquisition cycles (`L1 -> L2` vs `L2 -> L1`) or `await` while holding `threading.Lock`.
   - [`unowned-resource-return`](docs/checks/unowned-resource-return.md): Returning `open(...)`, `NamedTemporaryFile`, `Popen`, or `httpx.Client` without caller `with` / `ExitStack` ownership.
 - **Category E — Import Graph & Module Hygiene**:

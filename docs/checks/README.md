@@ -2,7 +2,7 @@
 
 `pyrx check` analyzes invariants across modules and across the whole-program call, import, MRO/Protocol, and control-flow graph. Every check produces deterministic `pyrxFingerprint/v1` finding hashes and can be emitted as text, JSON, or SARIF 2.1.0.
 
-## All 17 Checks
+## All 18 Checks
 
 ### Category A — Anti-Sprawl & LLM Consolidation (`sprawl`)
 
@@ -35,6 +35,7 @@
 | :--- | :---: | :---: | :--- |
 | [`blocking-in-async`](blocking-in-async.md) | `on` | `error` | `async def` coroutines that directly or transitively invoke blocking synchronous operations (`time.sleep`, `open`, `requests`, `subprocess.run`). |
 | [`stalled-read-loop`](stalled-read-loop.md) | `off` | `warning` | `while` loops over a file, socket or stream that never end once the stream has no more data. |
+| [`unbounded-receive-buffer`](unbounded-receive-buffer.md) | `off` | `warning` | asyncio and Twisted protocol callbacks that add received data to an attribute whose length nothing limits. |
 | [`lock-order-inversion`](lock-order-inversion.md) | `on` | `error` | Interprocedural lock acquisition cycles (`L1 -> L2` vs `L2 -> L1`) or `await` statements while holding a non-async `threading.Lock`. |
 | [`unowned-resource-return`](unowned-resource-return.md) | `on` | `warning` | Returning context-managed resources (`open()`, `NamedTemporaryFile(delete=False)`, `Popen`, `httpx.Client`) without caller `with` / `ExitStack` ownership. |
 
