@@ -51,10 +51,12 @@ pub struct SourceSelectionOptions {
 
 impl WorkspaceConfig {
     pub fn discover(start_dir: &Path) -> Self {
-        let project_root = find_project_root(start_dir).unwrap_or_else(|| {
-            fs::canonicalize(start_dir).unwrap_or_else(|_| start_dir.to_path_buf())
-        });
-        Self::at_root(&project_root)
+        let start_dir = match start_dir.parent() {
+            Some(parent) if start_dir.is_file() => parent,
+            _ => start_dir,
+        };
+        let start_dir = canonical(start_dir);
+        Self::at_root(find_project_root(&start_dir).unwrap_or(&start_dir))
     }
 
     /// Explicit project roots must not inherit a containing repository's package roots.
@@ -249,12 +251,8 @@ pub fn select_sources(
     let working_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut ws = if let Some(explicit_root) = &opts.project_root {
         WorkspaceConfig::at_root(explicit_root)
-    } else if let Some(source) = opts.sources.first() {
-        let source_dir = working_dir.join(source.parent().unwrap_or(source));
-        let root = find_project_root(&source_dir).unwrap_or_else(|| package_parent(&source_dir));
-        WorkspaceConfig::at_root(&root)
     } else {
-        WorkspaceConfig::discover(&working_dir)
+        WorkspaceConfig::at_root(&root_for_sources(&working_dir, &opts.sources))
     };
 
     for ep in &opts.extra_entry_points {
@@ -471,16 +469,14 @@ pub fn is_test_path(rel_path: &str, module_name: &str) -> bool {
     false
 }
 
-fn find_project_root(start: &Path) -> Option<PathBuf> {
-    let init = if start.is_file() {
-        start.parent()?
-    } else {
-        start
-    };
-    let canon = fs::canonicalize(init).unwrap_or_else(|_| init.to_path_buf());
-    let mut cur: Option<&Path> = Some(&canon);
-    while let Some(dir) = cur {
-        if dir.join("pyproject.toml").is_file()
+fn canonical(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// The closest directory with a project marker, from the canonical path `start` upwards.
+fn find_project_root(start: &Path) -> Option<&Path> {
+    start.ancestors().find(|dir| {
+        dir.join("pyproject.toml").is_file()
             || dir.join("uv.lock").is_file()
             || dir.join(".pyrx.toml").is_file()
             || dir.join(".pyrex.toml").is_file()
@@ -488,19 +484,30 @@ fn find_project_root(start: &Path) -> Option<PathBuf> {
             || dir.join(".pyrex-check.json").is_file()
             || dir.join(".buckconfig").is_file()
             || dir.join(".git").exists()
-        {
-            return Some(dir.to_path_buf());
-        }
-        cur = dir.parent();
-    }
-    None
+    })
 }
 
-/// The closest directory that is not inside a package, from which modules are imported.
-fn package_parent(dir: &Path) -> PathBuf {
-    let mut dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    while dir.join("__init__.py").is_file() && dir.pop() {}
-    dir
+/// The marked project of the first source. Without one, the closest directory that contains
+/// all sources and is not inside a package, so that each source has a path below the root
+/// and an importable name.
+fn root_for_sources(working_dir: &Path, sources: &[PathBuf]) -> PathBuf {
+    let mut dirs = sources.iter().map(|source| {
+        // `.` and `..` have no file name.
+        let dir = match source.parent() {
+            Some(parent) if source.file_name().is_some() => parent,
+            _ => source,
+        };
+        canonical(&working_dir.join(dir))
+    });
+    let mut root = dirs.next().unwrap_or_else(|| canonical(working_dir));
+    if let Some(marked) = find_project_root(&root) {
+        return marked.to_path_buf();
+    }
+    for dir in dirs {
+        while !dir.starts_with(&root) && root.pop() {}
+    }
+    while !sources.is_empty() && root.join("__init__.py").is_file() && root.pop() {}
+    root
 }
 
 fn parse_pyproject_toml(content: &str, project_root: &Path, config: &mut WorkspaceConfig) {

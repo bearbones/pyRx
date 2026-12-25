@@ -8,8 +8,10 @@ fn write(root: &Path, files: &[(&str, &str)]) {
     }
 }
 
+/// Not in the default directory for temporary files, which can be inside a checkout: a
+/// project marker above the files would become the root.
 fn package() -> tempfile::TempDir {
-    let root = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir_in("/tmp").unwrap();
     write(
         root.path(),
         &[
@@ -92,9 +94,24 @@ fn several_sources_and_directories_keep_their_package_names() {
         ["scanner.cli", "scanner.sub.deep"]
     );
 
+    // Without a common package, names start at the directory that contains all sources.
+    let mixed = ["scanner/cli.py", "plain/tool.py", "scanner/sub/deep.py"];
+    for first in 0..mixed.len() {
+        let mut args = Vec::new();
+        for index in 0..mixed.len() {
+            args.extend(["--source", mixed[(first + index) % mixed.len()]]);
+        }
+        let found = names(check(root, &args));
+        assert_eq!(found, ["plain.tool", "scanner.cli", "scanner.sub.deep"]);
+    }
+
     let all = ["scanner", "scanner.cli", "scanner.sub", "scanner.sub.deep"];
     assert_eq!(names(check(root, &["--source", "scanner"])), all);
     assert_eq!(names(check(root, &["--source", "scanner/sub"])), all[2..]);
+    for (directory, source) in [("scanner", "."), ("scanner/sub", "..")] {
+        let found = names(check(&root.join(directory), &["--source", source]));
+        assert_eq!(found, all, "{source}");
+    }
 }
 
 #[test]
@@ -114,4 +131,12 @@ fn a_relative_source_does_not_depend_on_the_project_root() {
     assert_eq!(found, deep);
     let tool = check(&root.join("plain"), &["--source", "tool.py"]);
     assert_eq!(tool, module("plain/tool.py", "plain.tool"));
+}
+
+#[test]
+fn discovery_from_an_unmarked_file_uses_its_directory() {
+    let root = package();
+    let config = pyrx::workspace::WorkspaceConfig::discover(&root.path().join("plain/tool.py"));
+    let expected = root.path().join("plain").canonicalize().unwrap();
+    assert_eq!(config.project_root, expected);
 }
