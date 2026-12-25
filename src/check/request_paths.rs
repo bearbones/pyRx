@@ -338,7 +338,9 @@ impl<'a> Paths<'a> {
         let mut pending = vec![(path, joined, Steps::new())];
         let mut seen = BTreeSet::new();
         // Guards of the next round of a loop come later in the text.
-        let end = self.loop_end(scope, path).unwrap_or(path.end());
+        let end = self
+            .loop_around(scope, path)
+            .map_or(path.end(), |at| at.end());
         while let Some((expr, joined, steps)) = pending.pop() {
             if !seen.insert((std::ptr::from_ref(expr), joined)) || self.is_guarded(scope, expr, end)
             {
@@ -417,20 +419,27 @@ impl<'a> Paths<'a> {
         guards.any(|guard| *guard <= end && replaced.is_none_or(|start| start < *guard))
     }
 
-    /// End of the outermost loop around `node`.
-    fn loop_end(&self, scope: Scope, node: &impl Ranged) -> Option<TextSize> {
+    /// The outermost loop around `node`.
+    fn loop_around(&self, scope: Scope, node: &impl Ranged) -> Option<TextRange> {
         let loops = self.loops.get(scope.function?.qname.as_str())?.iter();
         let mut around = loops.filter(|at| at.contains_range(node.range()));
-        around.next().map(|at| at.end())
+        around.next().copied()
     }
 
     /// A name for the value of `expr`: `path`, `file.filename` or `request.args["name"]`.
     fn identity(&self, scope: Scope<'a>, expr: &'a Expr) -> Option<String> {
-        dotted(expr).or_else(|| {
-            let is_item = expr.is_subscript_expr() || expr.is_call_expr();
-            (is_item && self.is_request_value(scope, expr))
-                .then(|| scope.module.text_of(expr).to_string())
-        })
+        let (mapping, key) = match expr {
+            Expr::Subscript(item) => (&*item.value, &*item.slice),
+            Expr::Call(call) => match &*call.func {
+                Expr::Attribute(method) => (&*method.value, argument(call, 0, "key")?),
+                _ => return None,
+            },
+            _ => return dotted(expr),
+        };
+        let key = string_literal(key)?;
+        let mapping = scope.module.text_of(mapping);
+        self.is_request_value(scope, expr)
+            .then(|| format!("{mapping}[{key}]"))
     }
 
     /// Expressions whose text is kept in the path that `expr` evaluates to, and whether
@@ -452,10 +461,13 @@ impl<'a> Paths<'a> {
                 // Only the assignments that can reach this read.
                 let function = scope.function;
                 let replaced = function.and_then(|function| last_overwrite(function, name));
-                let in_loop = self.loop_end(scope, expr).is_some();
+                let around = self.loop_around(scope, expr);
+                let is_repeated = |value: &Expr| {
+                    around.is_some_and(|around| around.contains_range(value.range()))
+                };
                 let reaching = values.iter().filter(|value| {
                     replaced.is_none_or(|stmt| value.start() >= stmt.start())
-                        && (in_loop || function.is_none() || value.end() <= name.start())
+                        && (is_repeated(value) || function.is_none() || value.end() <= name.start())
                 });
                 reaching.map(|value| (*value, false)).collect()
             }
@@ -570,6 +582,8 @@ impl<'a> Paths<'a> {
             Expr::Subscript(item) => self.object(scope, &item.value) == Some(Object::Values),
             Expr::Call(call) => matches!(&*call.func, Expr::Attribute(method)
                 if method.attr.as_str() == "get"
+                    // `args.get("count", type=int)`
+                    && argument(call, 2, "type").is_none_or(|to| dotted(to).as_deref() == Some("str"))
                     && self.object(scope, &method.value) == Some(Object::Values)),
             _ => false,
         }
@@ -994,6 +1008,7 @@ fn says_nothing(function: &str) -> bool {
             | "get"
             | "strip"
             | "lower"
+            | "upper"
             | "join"
             | "joinpath"
             | "splitext"

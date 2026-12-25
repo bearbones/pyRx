@@ -135,6 +135,21 @@ async def read(name: str):
 }
 
 #[test]
+fn an_assignment_after_a_loop_does_not_reach_the_loop() {
+    let source = "
+@router.get('/files')
+async def read(name: str):
+    path = ROOT / 'fixed'
+    for attempt in range(3):
+        open(path)
+    path = ROOT / name
+";
+    assert_eq!(count(source), 0);
+    let inside = source.replace("    path = ROOT / name", "        path = ROOT / name");
+    assert_eq!(count(&inside), 1);
+}
+
+#[test]
 fn checks_apply_to_repeated_reads_of_a_request_value() {
     let header = "
 from flask import Flask, request
@@ -147,6 +162,10 @@ def read():
     let found = |body: &str| findings(&[("app.py", &format!("{header}{body}"))]).len();
     assert_eq!(found(read), 1);
     assert_eq!(found(&format!("{check}{read}")), 0);
+    let other_quotes = check.replace("args['name']", "args.get(\"name\")");
+    assert_eq!(found(&format!("{other_quotes}{read}")), 0);
+    let number = read.replace("args['name']", "args.get('name', type=int)");
+    assert_eq!(found(&number), 0);
     assert_eq!(
         found(&format!("{}{read}", check.replace("name", "kind"))),
         1
@@ -218,6 +237,7 @@ fn a_test_of_the_name_or_path_is_a_check() {
         "log_unchecked(file.filename)",
         "if file.filename is None:\n        raise ValueError()",
         "if not file.filename.endswith('.csv'):\n        raise ValueError()",
+        "if not file.filename.upper().endswith('.CSV'):\n        raise ValueError()",
         "if target.exists():\n        raise ValueError()",
         "if os.path.isfile(target):\n        raise ValueError()",
         "if target.resolve().exists():\n        raise ValueError()",
