@@ -1,9 +1,9 @@
 use crate::model::*;
+use crate::syntax::parse_module;
 use crate::workspace::{SourceModule, WorkspaceConfig, resolve_relative_import};
 use ruff_python_ast::{
     CmpOp, ExceptHandler, Expr, ModModule, Operator, Stmt, StmtClassDef, StmtFunctionDef, UnaryOp,
 };
-use ruff_python_parser::parse_module;
 use ruff_source_file::LineIndex;
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -67,7 +67,7 @@ pub fn index_module_str(
 
     let parsed = parse_module(&sanitized_cow);
     let (ast_mod, outcome, error_detail) = match parsed {
-        Ok(p) => (p.into_syntax(), ParseOutcome::Indexed, None),
+        Ok(module) => (module, ParseOutcome::Indexed, None),
         Err(err) => {
             return ModuleShard {
                 module_name: module_name.to_string(),

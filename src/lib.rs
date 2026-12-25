@@ -3,6 +3,7 @@ pub mod check;
 mod frameworks;
 pub mod indexer;
 pub mod morph;
+mod syntax;
 pub mod workspace;
 
 pub use megascope::{diff, ffi, graph, model, query, snapshot};
