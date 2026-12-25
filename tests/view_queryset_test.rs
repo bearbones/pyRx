@@ -1,7 +1,7 @@
 //! `drf-queryset-bypass`: REST framework handlers that ignore their own `get_queryset`.
 use pyrx::{
     bake_program_index,
-    check::{Finding, ResolvedCheckConfig, run_checks},
+    check::{Finding, ResolvedCheckConfig, compute_finding_fingerprint, run_checks},
     workspace::SourceSelectionOptions,
 };
 use std::fs;
@@ -100,6 +100,8 @@ fn lookups_that_stay_restricted_are_not_reported() {
         "Invoice.objects.get(pk=pk, owner=request.user)",
         "Invoice.objects.filter(pk=pk).get(owner=request.user)",
         "get_object_or_404(Invoice.objects.filter(owner=request.user), pk=pk)",
+        "get_object_or_404(Invoice.objects.filter(pk=pk), owner=request.user)",
+        "Invoice.objects.filter(pk=pk)\n        invoice = invoice.get(owner=request.user)",
         // Another model, which the queryset says nothing about.
         "Country.objects.get(pk=pk)",
         // Not chosen by the client.
@@ -176,9 +178,79 @@ fn a_lookup_that_repeats_the_condition_of_the_queryset_is_not_reported() {
         .replace(restricted, "filter(account_id=self.kwargs['account_id'])")
         .replace(LOOKUP, lookup);
     assert_eq!(count(&view), 0);
+    let mapping = |view: &str| view.replace("['account_id']", ".get('account_id')");
+    assert_eq!(count(&mapping(&view)), 0);
+    // Only in the handler.
+    let look_up = |by: &str| {
+        let (before, after) = view.rsplit_once(lookup).unwrap();
+        format!("{before}Invoice.objects.filter(account_id={by}){after}")
+    };
+    let param = look_up("account_id").replace("pk=None", "account_id");
+    assert_eq!(count(&param), 0);
+    // Another value from the request, or the opposite condition.
+    assert_eq!(count(&look_up("request.data['account']")), 1);
+    let excluded = view.replace(
+        "return Invoice.objects.filter",
+        "return Invoice.objects.exclude",
+    );
+    assert_eq!(count(&excluded), 1);
     let two = "filter(account_id=self.kwargs['account_id'], owner=self.request.user)";
     let view = VIEW.replace(restricted, two).replace(LOOKUP, lookup);
     assert_eq!(count(&view), 1);
+}
+
+#[test]
+fn the_model_is_the_one_that_the_queryset_returns() {
+    let returned = "return Invoice.objects.filter(owner=self.request.user)";
+    let own = "Invoice.objects.filter(owner=self.request.user)";
+    let replaced = format!("qs = Country.objects.all()\n        qs = {own}\n        return qs");
+    let view = VIEW.replace(returned, &replaced);
+    assert_eq!(count(&view), 1);
+    assert_eq!(
+        count(&view.replace(LOOKUP, "Country.objects.get(pk=pk)")),
+        0
+    );
+
+    let either = format!("return {own} if self.request.user.id else Invoice.objects.none()");
+    assert_eq!(count(&VIEW.replace(returned, &either)), 1);
+    let open = format!("return self.queryset if self.action == 'pay' else {own}");
+    assert_eq!(count(&VIEW.replace(returned, &open)), 0);
+
+    // A project base without the attribute `queryset`.
+    let view = VIEW
+        .replace("    queryset = Invoice.objects.all()\n", "")
+        .replace(
+            own,
+            "super().get_queryset().filter(owner=self.request.user)",
+        )
+        .replace("(viewsets.ModelViewSet)", "(Base)")
+        .replace(
+            "class InvoiceViewSet",
+            "class Base(viewsets.ModelViewSet):
+    def get_queryset(self):
+        return Invoice.objects.all()
+
+class InvoiceViewSet",
+        );
+    assert_eq!(count(&view), 1);
+}
+
+#[test]
+fn a_new_view_with_the_same_handler_changes_the_fingerprint() {
+    let views = |count: usize| {
+        let mut code = VIEW.to_string();
+        for number in 1..count {
+            code += &format!("\nclass Other{number}(InvoiceViewSet):\n    pass\n");
+        }
+        let found = findings(&[("models.py", MODELS), ("views.py", &code)]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        found.into_iter().next().unwrap()
+    };
+    let (one, two) = (views(1), views(2));
+    assert_ne!(one.fingerprint, two.fingerprint);
+    let expected =
+        compute_finding_fingerprint(&two.check, &two.kind, &two.file, &two.scope, &two.entities);
+    assert_eq!(two.fingerprint, expected);
 }
 
 #[test]
