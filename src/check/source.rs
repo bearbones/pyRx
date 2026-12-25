@@ -24,6 +24,11 @@ impl Module {
         let at = self.lines.line_column(node.start(), &self.text);
         (at.line.get() as u32, at.column.get() as u32)
     }
+
+    /// Source text of a node.
+    pub fn text_of(&self, node: &impl Ranged) -> &str {
+        &self.text[node.range()]
+    }
 }
 
 #[derive(Default)]
