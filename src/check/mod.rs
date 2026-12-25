@@ -3,6 +3,7 @@ mod decorators;
 mod dotenv;
 pub mod evidence;
 pub mod exceptions;
+mod image_limit;
 mod impact;
 pub mod imports;
 pub mod reachability;
@@ -1119,6 +1120,9 @@ pub fn run_checks(
         let sev = cfg.severities["import-side-effects"];
         raw_findings.extend(imports::check_import_side_effects(index, sev));
         raw_findings.extend(dotenv::check(index, sev, &cfg.entry_points));
+        let (findings, unavailable) = image_limit::check(index, sev, &cfg.entry_points);
+        raw_findings.extend(findings);
+        check_failures.extend(unavailable);
     }
     if cfg.enabled_checks.contains("import-cycle") {
         let sev = cfg.severities["import-cycle"];
