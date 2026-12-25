@@ -264,6 +264,22 @@ def issue(user: str) -> str:
     )
     .unwrap();
 
+    // drf-queryset-bypass
+    fs::write(
+        pkg.join("invoices.py"),
+        r#"from rest_framework import viewsets
+from .records import Invoice
+
+class InvoiceViewSet(viewsets.ModelViewSet):
+    def get_queryset(self):
+        return Invoice.objects.filter(owner=self.request.user)
+
+    def destroy(self, request, pk=None):
+        Invoice.objects.get(pk=pk).delete()
+"#,
+    )
+    .unwrap();
+
     // request-path-traversal
     fs::write(
         pkg.join("uploads.py"),

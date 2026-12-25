@@ -113,6 +113,7 @@ pyrx check --project . --baseline .pyrx-baseline.json --patch-file pr.diff
   - [`import-cycle`](docs/checks/import-cycle.md): Strongly connected components (SCCs) in the runtime import graph outside `if TYPE_CHECKING:`.
   - [`heavy-import-leak`](docs/checks/heavy-import-leak.md): Lightweight modules importing heavyweight packages (`torch`, `tensorflow`, `pandas`, etc.) at top level without Python 3.15 `lazy import`.
 - **Category F — Trust Boundaries**:
+  - [`drf-queryset-bypass`](docs/checks/drf-queryset-bypass.md): Django REST framework handlers that look an object up outside the queryset that the view restricts by request.
   - [`request-path-traversal`](docs/checks/request-path-traversal.md): File paths joined from request values, such as the filename of an upload, without a check that they stay inside the directory.
   - [`signing-key-fallback`](docs/checks/signing-key-fallback.md): Token, cookie and webhook signing keys that fall back to a string literal when an environment variable is unset.
   - [`ssrf-dns-rebinding`](docs/checks/ssrf-dns-rebinding.md): URLs whose host is resolved and checked for private addresses, and then resolved again by the HTTP client.

@@ -1,0 +1,173 @@
+//! `drf-queryset-bypass`: REST framework handlers that ignore their own `get_queryset`.
+use pyrx::{
+    bake_program_index,
+    check::{Finding, ResolvedCheckConfig, run_checks},
+    workspace::SourceSelectionOptions,
+};
+use std::fs;
+
+fn findings(files: &[(&str, &str)]) -> Vec<Finding> {
+    let root = tempfile::tempdir().unwrap();
+    for (file, contents) in files {
+        fs::write(root.path().join(file), contents).unwrap();
+    }
+    let options = SourceSelectionOptions {
+        project_root: Some(root.path().into()),
+        no_cache: true,
+        ..Default::default()
+    };
+    let index = bake_program_index(&options, vec![], 1).unwrap();
+    let mut config = ResolvedCheckConfig::default();
+    config.apply_spec_tokens(["drf-queryset-bypass"]).unwrap();
+    let report = run_checks(&index, &config, None, None);
+    assert_eq!(report.summary.failed, 0, "{files:?}");
+    report.findings
+}
+
+const MODELS: &str = "
+from django.db import models
+
+class Invoice(models.Model):
+    owner = models.ForeignKey('User')
+
+class Country(models.Model):
+    code = models.TextField()
+";
+
+const VIEW: &str = "
+from django.shortcuts import get_object_or_404
+from rest_framework import viewsets
+from rest_framework.decorators import action
+from rest_framework.response import Response
+from models import Country, Invoice
+
+class InvoiceViewSet(viewsets.ModelViewSet):
+    queryset = Invoice.objects.all()
+
+    def get_queryset(self):
+        return Invoice.objects.filter(owner=self.request.user)
+
+    @action(detail=True, methods=['post'])
+    def pay(self, request, pk=None):
+        invoice = Invoice.objects.get(pk=pk)
+        return Response(invoice.pay())
+";
+
+const LOOKUP: &str = "Invoice.objects.get(pk=pk)";
+
+fn count(view: &str) -> usize {
+    findings(&[("models.py", MODELS), ("views.py", view)]).len()
+}
+
+fn with_lookup(lookup: &str) -> usize {
+    count(&VIEW.replace(LOOKUP, lookup))
+}
+
+#[test]
+fn a_lookup_around_the_restricted_queryset_is_reported() {
+    let found = findings(&[("models.py", MODELS), ("views.py", VIEW)]);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!((found[0].file.as_str(), found[0].line), ("views.py", 16));
+    assert!(found[0].message.starts_with("pay() looks up Invoice"));
+    assert_eq!(found[0].evidence[0].line, 11);
+}
+
+#[test]
+fn every_form_of_the_lookup_is_recognized() {
+    for lookup in [
+        "get_object_or_404(Invoice, pk=pk)",
+        "get_object_or_404(Invoice.objects.all(), id=self.kwargs['pk'])",
+        "self.queryset.get(pk=pk)",
+        "Invoice.objects.filter(pk=pk).first()",
+        "Invoice.objects.get(id=request.data['invoice'])",
+    ] {
+        assert_eq!(with_lookup(lookup), 1, "{lookup}");
+    }
+}
+
+#[test]
+fn lookups_that_stay_restricted_are_not_reported() {
+    for lookup in [
+        "self.get_object()",
+        "self.get_queryset().get(pk=pk)",
+        "get_object_or_404(self.get_queryset(), pk=pk)",
+        // The lookup itself names the owner.
+        "Invoice.objects.get(pk=pk, owner=request.user)",
+        // Another model, which the queryset says nothing about.
+        "Country.objects.get(pk=pk)",
+        // Not chosen by the client.
+        "Invoice.objects.get(pk=DEFAULT)",
+        "Invoice.objects.get(pk=request.user.invoice_id)",
+    ] {
+        assert_eq!(with_lookup(lookup), 0, "{lookup}");
+    }
+}
+
+#[test]
+fn a_permission_test_in_the_handler_counts() {
+    let lookup = "        invoice = Invoice.objects.get(pk=pk)\n";
+    for test in [
+        "        self.check_object_permissions(request, invoice)\n",
+        "        if invoice.owner != request.user:\n            raise PermissionDenied()\n",
+    ] {
+        let view = VIEW.replace(lookup, &format!("{lookup}{test}"));
+        assert_eq!(count(&view), 0, "{test}");
+    }
+    let own = VIEW.replace(
+        "detail=True",
+        "detail=True, permission_classes=[IsAdminUser]",
+    );
+    assert_eq!(count(&own), 0);
+}
+
+#[test]
+fn a_queryset_that_does_not_depend_on_the_request_restricts_nobody() {
+    for queryset in [
+        "select_related('owner')",
+        "filter(year=self.request.query_params['year'])",
+    ] {
+        let view = VIEW.replace("filter(owner=self.request.user)", queryset);
+        assert_eq!(count(&view), 0, "{queryset}");
+    }
+    let start = "    def get_queryset(self):\n";
+    for only_some in ["self.request.method != 'GET'", "self.action == 'pay'"] {
+        let all = format!("        if {only_some}:\n            return Invoice.objects.all()\n");
+        let view = VIEW.replace(start, &format!("{start}{all}"));
+        assert_eq!(count(&view), 0, "{only_some}");
+        let fewer = all.replace("all()", "none()");
+        let view = VIEW.replace(start, &format!("{start}{fewer}"));
+        assert_eq!(count(&view), 1, "{only_some}");
+    }
+}
+
+#[test]
+fn an_inherited_queryset_counts() {
+    let base = "
+from rest_framework import generics
+from models import Invoice
+
+class OwnInvoices(generics.GenericAPIView):
+    def get_queryset(self):
+        return Invoice.objects.filter(owner=self.request.user)
+";
+    let view = "
+from base import OwnInvoices
+from models import Invoice
+
+class InvoiceView(OwnInvoices):
+    def delete(self, request, invoice_id):
+        Invoice.objects.get(id=invoice_id).delete()
+";
+    let files = [("models.py", MODELS), ("base.py", base), ("views.py", view)];
+    let found = findings(&files);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].evidence[0].file, "base.py");
+    // A method that no request reaches directly.
+    let helper = view.replace("def delete(", "def load(");
+    let files = [
+        ("models.py", MODELS),
+        ("base.py", base),
+        ("views.py", &helper),
+    ];
+    assert_eq!(findings(&files).len(), 0);
+}
