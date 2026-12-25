@@ -1,4 +1,5 @@
 pub mod async_conc;
+mod dotenv;
 pub mod evidence;
 pub mod exceptions;
 mod impact;
@@ -1063,6 +1064,7 @@ pub fn run_checks(
     if cfg.enabled_checks.contains("import-side-effects") {
         let sev = cfg.severities["import-side-effects"];
         raw_findings.extend(imports::check_import_side_effects(index, sev));
+        raw_findings.extend(dotenv::check(index, sev, &cfg.entry_points));
     }
     if cfg.enabled_checks.contains("import-cycle") {
         let sev = cfg.severities["import-cycle"];

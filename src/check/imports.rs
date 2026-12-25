@@ -45,14 +45,8 @@ pub fn check_import_side_effects(index: &ProgramIndex, severity: CheckSeverity) 
             ) {
                 continue;
             }
-            if let Some(ctx) = index.contexts.get(top_edge.context_id as usize) {
-                let in_main_or_tc = ctx.guards.iter().any(|g| {
-                    g.in_true_branch
-                        && matches!(g.kind, GuardKind::MainGuard | GuardKind::TypeChecking)
-                });
-                if in_main_or_tc {
-                    continue;
-                }
+            if !runs_on_import(top_edge, index) {
+                continue;
             }
 
             // Check if `top_edge.callee` directly or transitively executes an impure import-time side effect
@@ -86,11 +80,36 @@ pub fn check_import_side_effects(index: &ProgramIndex, severity: CheckSeverity) 
     findings
 }
 
+/// Whether a call is outside `if __name__ == "__main__":` and `if TYPE_CHECKING:`.
+pub(super) fn runs_on_import(call: &CallEdge, index: &ProgramIndex) -> bool {
+    let context = index.contexts.get(call.context_id as usize);
+    !context.is_some_and(|context| {
+        context.guards.iter().any(|guard| {
+            guard.in_true_branch
+                && matches!(guard.kind, GuardKind::MainGuard | GuardKind::TypeChecking)
+        })
+    })
+}
+
 fn find_transitive_side_effect(
     top_edge: &CallEdge,
     index: &ProgramIndex,
 ) -> Option<(&'static str, String, Vec<CallEdge>)> {
-    if let Some(kind) = classify_side_effect_call(&top_edge.callee, &top_edge.arg_constants) {
+    let classify = |edge: &CallEdge| classify_side_effect_call(&edge.callee, &edge.arg_constants);
+    find_effect(top_edge, index, &classify, &|_| true, true)
+}
+
+/// Nearest call that `classify` accepts among the calls `top_edge` leads to, with the
+/// path to it. Calls that `runs` rejects are not followed. `env_mutation` also accepts
+/// functions that change `os.environ`.
+pub(super) fn find_effect(
+    top_edge: &CallEdge,
+    index: &ProgramIndex,
+    classify: &dyn Fn(&CallEdge) -> Option<&'static str>,
+    runs: &dyn Fn(&CallEdge) -> bool,
+    env_mutation: bool,
+) -> Option<(&'static str, String, Vec<CallEdge>)> {
+    if let Some(kind) = classify(top_edge) {
         return Some((kind, top_edge.callee.clone(), vec![top_edge.clone()]));
     }
 
@@ -106,21 +125,22 @@ fn find_transitive_side_effect(
 
     while let Some((cur, path)) = queue.pop_front() {
         // Check if `cur` mutates os.environ
-        if index
-            .env_accesses
-            .iter()
-            .any(|a| a.is_mutation && a.enclosing_entity == cur)
+        if env_mutation
+            && index
+                .env_accesses
+                .iter()
+                .any(|a| a.is_mutation && a.enclosing_entity == cur)
         {
             return Some(("env_mutation", cur, path));
         }
 
         for edge in index.effective_callees(&cur) {
-            if edge.kind == CallEdgeKind::HigherOrderCallback {
+            if edge.kind == CallEdgeKind::HigherOrderCallback || !runs(&edge) {
                 continue;
             }
             let mut next_path = path.clone();
             next_path.push(edge.clone());
-            if let Some(kind) = classify_side_effect_call(&edge.callee, &edge.arg_constants) {
+            if let Some(kind) = classify(&edge) {
                 return Some((kind, edge.callee, next_path));
             }
             if index.entity_by_qname.contains_key(&edge.callee)
