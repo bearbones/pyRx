@@ -48,7 +48,7 @@ With `requests`, mount an adapter that connects to the checked address; with `ht
 ## What It Leaves Out
 
 - Clients with a `connector`, `transport`, `mounts` or proxy argument, sessions with a mounted adapter other than `HTTPAdapter`, and openers with an HTTP handler defined in the project. The check does not verify that they are correct.
-- Code that replaces `socket.getaddrinfo` around the request.
+- Code that replaces `socket.getaddrinfo` around the request. A replacement that is never undone silences the check for the whole project.
 - A client that cannot be traced to its constructor, and a check made in a different function than the request, such as a middleware.
 - Redirects. A client that follows them can reach a private address without DNS rebinding.
 

@@ -43,12 +43,23 @@ pub(super) fn check(
     let program = Program::new(index, &sources);
     let summaries = Summaries::new(&program);
     let mut found = Vec::new();
-    if !summaries.validated.is_empty() {
+    if !summaries.validated.is_empty() && !program.scopes().any(replaces_lookup) {
         for function in program.functions.values() {
             found.extend(findings(&program, &summaries, function, severity));
         }
     }
     (found, sources.unavailable)
+}
+
+/// Whether the scope replaces `socket.getaddrinfo` without restoring it. Every lookup of
+/// the project then passes through the replacement.
+fn replaces_lookup(scope: Scope) -> bool {
+    let assigned = expressions(scope.body());
+    let assigned = assigned.into_iter().filter(|expr| {
+        matches!(expr, Expr::Attribute(attr)
+            if attr.attr.as_str() == "getaddrinfo" && attr.ctx.is_store())
+    });
+    assigned.count() == 1
 }
 
 fn findings<'a>(

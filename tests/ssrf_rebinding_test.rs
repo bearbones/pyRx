@@ -321,3 +321,27 @@ def fetch(url):
 ";
     assert!(with_guard(source).is_empty());
 }
+
+#[test]
+fn a_permanent_replacement_of_the_resolver_covers_every_request() {
+    let source = "
+import socket
+import requests
+from guard import check_url
+
+def fetch(url):
+    check_url(url)
+    return requests.get(url)
+";
+    let permanent = "
+def install():
+    original = socket.getaddrinfo
+    def checked(*args):
+        return check_all(original(*args))
+    socket.getaddrinfo = checked
+";
+    let temporary = format!("{permanent}    run()\n    socket.getaddrinfo = original\n");
+    assert_eq!(with_guard(source).len(), 1);
+    assert_eq!(with_guard(&format!("{source}{permanent}")).len(), 0);
+    assert_eq!(with_guard(&format!("{source}{temporary}")).len(), 1);
+}
