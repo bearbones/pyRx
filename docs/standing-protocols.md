@@ -8,7 +8,7 @@ primary_oracle: "timeout 300s cargo test --all-targets && timeout 180s cargo cli
 # Standing Autonomous Protocols — `pyRx`
 
 Durable reference for unsupervised, monotonic-value workflows in `pyRx`
-(Python whole-program call-graph indexer, 16 cross-module checks, and lossless
+(Python whole-program call-graph indexer, cross-module checks, and lossless
 CST `morph` rewriter built in Rust on `megascope` + `ruff_python_parser`).
 
 ## Protocol: Indexer, Check & Lossless CST Rewriter Fuzzing
@@ -19,7 +19,7 @@ CST `morph` rewriter built in Rust on `megascope` + `ruff_python_parser`).
 - **default_stop**: `time=20m/target | crashes>=1 | indefinite`
 - **tier**: `pr-ready`
 - **oracle**: `timeout 300s cargo test --all-targets`
-- **summary**: Fuzz src/indexer.rs, all 16 checks in src/check/, and lossless byte-span CST rewrites in src/morph/mod.rs for panics, invalid Python output, and determinism breaks.
+- **summary**: Fuzz src/indexer.rs, all checks in src/check/, and lossless byte-span CST rewrites in src/morph/mod.rs for panics, invalid Python output, and determinism breaks.
 
 ### Priority Targets & Invariants
 - **`src/indexer.rs`**: adversarial Python 3.10–3.15 syntax (PEP 810 `lazy import`,
@@ -64,7 +64,7 @@ CST `morph` rewriter built in Rust on `megascope` + `ruff_python_parser`).
 - **default_stop**: `cycles=5 | killed-mutants>=3 | indefinite`
 - **tier**: `pr-ready`
 - **oracle**: `timeout 300s cargo test --all-targets`
-- **summary**: Run cargo-mutants (&& <-> ||) and adversarial blind mutation testing across the 16 static analysis checks, workspace discovery, and CST rewriter.
+- **summary**: Run cargo-mutants (&& <-> ||) and adversarial blind mutation testing across the static analysis checks, workspace discovery, and CST rewriter.
 
 ### Focus Modules
 - `src/check/` (`sprawl.rs`, `reachability.rs`, `exceptions.rs`, `async_conc.rs`,

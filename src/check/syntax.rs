@@ -17,6 +17,22 @@ pub(super) struct Scope<'a> {
     pub function: Option<&'a Function<'a>>,
 }
 
+impl<'a> Scope<'a> {
+    pub fn body(&self) -> &'a [Stmt] {
+        match self.function {
+            Some(function) => &function.def.body,
+            None => &self.module.body,
+        }
+    }
+
+    pub fn name(&self) -> String {
+        match self.function {
+            Some(function) => function.qname.clone(),
+            None => format!("{}.<module>", self.module.name),
+        }
+    }
+}
+
 pub(super) struct Function<'a> {
     pub qname: String,
     /// Qualified name of the class whose body defines this method.
@@ -54,9 +70,15 @@ impl<'a> Function<'a> {
     }
 }
 
+pub(super) struct Class<'a> {
+    pub def: &'a StmtClassDef,
+    pub module: &'a Module,
+}
+
 /// Definitions and names of the whole project, by qualified name.
 pub(super) struct Program<'a> {
     pub index: &'a ProgramIndex,
+    modules: &'a [Module],
     /// The first definition of each function, as in the index.
     pub functions: BTreeMap<String, Function<'a>>,
     /// Functions with more than one definition.
@@ -67,7 +89,7 @@ pub(super) struct Program<'a> {
     /// replaced by an assignment. They do not resolve.
     ambiguous: BTreeSet<String>,
     /// Class bodies, by qualified name. The first definition is kept.
-    pub classes: BTreeMap<String, &'a StmtClassDef>,
+    pub classes: BTreeMap<String, Class<'a>>,
     /// Names defined by `def` or `class` at module level.
     definitions: BTreeSet<String>,
     /// Module-level assignments.
@@ -78,6 +100,7 @@ impl<'a> Program<'a> {
     pub fn new(index: &'a ProgramIndex, sources: &'a Sources) -> Self {
         let mut program = Self {
             index,
+            modules: &sources.modules,
             functions: BTreeMap::new(),
             redefined: BTreeSet::new(),
             imports: BTreeMap::new(),
@@ -162,10 +185,19 @@ impl<'a> Program<'a> {
                 if class.is_none() && parent.is_none() {
                     self.definitions.insert(qname.clone());
                 }
-                self.classes.entry(qname).or_insert(def);
+                self.classes.entry(qname).or_insert(Class { def, module });
             }
             _ => {}
         });
+    }
+
+    /// Every module body and function body.
+    pub fn scopes(&'a self) -> impl Iterator<Item = Scope<'a>> {
+        let modules = self.modules.iter().map(|module| Scope {
+            module,
+            function: None,
+        });
+        modules.chain(self.functions.values().map(Function::scope))
     }
 
     /// The project function or method that a call runs, if it can be named.
@@ -181,6 +213,28 @@ impl<'a> Program<'a> {
             }
         }
         self.functions.get(&self.resolve(scope, &call.func)?)
+    }
+
+    /// Values bound to `name` in the function scopes visible from `scope`.
+    /// `Some(empty)` means the name is a parameter or is bound in a way that has no
+    /// single value; `None` means the lookup continues at module level.
+    pub fn local_values(
+        &'a self,
+        scope: Scope<'a>,
+        name: &str,
+    ) -> Option<(&'a [&'a Expr], Scope<'a>)> {
+        let mut function = scope.function;
+        while let Some(current) = function {
+            let here = Scope {
+                module: current.module,
+                function: Some(current),
+            };
+            if let Some(values) = current.locals.get(name) {
+                return Some((values, here));
+            }
+            function = current.parent.as_ref().and_then(|p| self.functions.get(p));
+        }
+        None
     }
 
     /// Dotted name of `expr` with imports and re-exports followed. A name bound in an
@@ -560,4 +614,27 @@ pub(super) fn ancestors(index: &ProgramIndex, class: &str) -> Vec<String> {
         next += 1;
     }
     found
+}
+
+/// Positional argument `position`, or the keyword argument `keyword`.
+pub(super) fn argument<'a>(call: &'a ExprCall, position: usize, keyword: &str) -> Option<&'a Expr> {
+    let args = &call.arguments.args;
+    let positional = args
+        .get(position)
+        .filter(|_| !args[..=position].iter().any(Expr::is_starred_expr));
+    positional.or_else(|| self::keyword(call, keyword))
+}
+
+pub(super) fn keyword<'a>(call: &'a ExprCall, name: &str) -> Option<&'a Expr> {
+    let mut keywords = call.arguments.keywords.iter();
+    keywords
+        .find(|kw| kw.arg.as_ref().is_some_and(|arg| arg.as_str() == name))
+        .map(|kw| &kw.value)
+}
+
+pub(super) fn string_literal(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::StringLiteral(literal) => Some(literal.value.to_str()),
+        _ => None,
+    }
 }
