@@ -546,10 +546,7 @@ impl<'a> ModuleAstIndexer<'a> {
         if let Some(dunder) = &self.dunder_all {
             return dunder.iter().any(|x| x == name);
         }
-        if self.is_package_init && !name.starts_with('_') {
-            return true;
-        }
-        false
+        self.is_package_init && !name.starts_with('_')
     }
 
     fn visit_stmt(&mut self, stmt: &Stmt) {
