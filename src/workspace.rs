@@ -494,8 +494,15 @@ fn find_project_root(start: &Path) -> Option<&Path> {
             || dir.join(".pyrx-check.json").is_file()
             || dir.join(".pyrex-check.json").is_file()
             || dir.join(".buckconfig").is_file()
-            || dir.join(".git").exists()
+            || is_git_checkout(dir)
     })
+}
+
+/// A linked worktree or submodule has a `.git` file. A `.git` directory without `HEAD` is not a
+/// repository; sandboxes can leave empty ones behind.
+fn is_git_checkout(dir: &Path) -> bool {
+    let git = dir.join(".git");
+    git.is_file() || git.join("HEAD").exists()
 }
 
 /// The marked project of the first source. Without one, the root is the closest directory
