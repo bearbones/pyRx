@@ -58,15 +58,11 @@ pub fn check_import_side_effects(index: &ProgramIndex, severity: CheckSeverity) 
             }
 
             // Check if `top_edge.callee` directly or transitively executes an impure import-time side effect
+            // A script may load its own `.env`; a module must not do it to its importers.
+            let own_env = !loaded_by_others.contains(mod_ent.module.as_str());
             if let Some((effect_kind, effect_callee, chain)) =
-                find_transitive_side_effect(top_edge, index)
+                find_transitive_side_effect(top_edge, index, own_env)
             {
-                // A script may load its own `.env`; a module must not do it to its importers.
-                if effect_kind == IMPLICIT_DOTENV
-                    && !loaded_by_others.contains(mod_ent.module.as_str())
-                {
-                    continue;
-                }
                 let path_str = if chain.len() <= 1 {
                     effect_callee.clone()
                 } else {
@@ -95,9 +91,19 @@ pub fn check_import_side_effects(index: &ProgramIndex, severity: CheckSeverity) 
 }
 
 /// Modules that run on behalf of other code: imported by a module that is not a test,
-/// or named by a configured entry point such as a console script.
+/// or named by a configured entry point such as a console script. Loading a module
+/// also runs the packages that contain it.
 fn modules_loaded_by_others(index: &ProgramIndex) -> BTreeSet<String> {
     let mut loaded = BTreeSet::new();
+    let mut add = |name: &str| {
+        let mut name = name;
+        while loaded.insert(name.to_string()) {
+            let Some((package, _)) = name.rsplit_once('.') else {
+                break;
+            };
+            name = package;
+        }
+    };
     for import in &index.imports {
         if import.is_type_checking
             || crate::workspace::is_test_path(&import.file, &import.importer_module)
@@ -105,18 +111,12 @@ fn modules_loaded_by_others(index: &ProgramIndex) -> BTreeSet<String> {
             continue;
         }
         if let Some(symbol) = &import.imported_symbol {
-            loaded.insert(format!("{}.{symbol}", import.target_module));
+            add(&format!("{}.{symbol}", import.target_module));
         }
-        if import.target_module != import.importer_module {
-            loaded.insert(import.target_module.clone());
-        }
+        add(&import.target_module);
     }
     for entry in &index.meta.configured_entry_points {
-        let module = entry.split(':').next().unwrap_or(entry);
-        loaded.insert(module.to_string());
-        if let Some((module, _)) = module.rsplit_once('.') {
-            loaded.insert(module.to_string());
-        }
+        add(entry.split(':').next().unwrap_or(entry));
     }
     loaded
 }
@@ -124,8 +124,13 @@ fn modules_loaded_by_others(index: &ProgramIndex) -> BTreeSet<String> {
 fn find_transitive_side_effect(
     top_edge: &CallEdge,
     index: &ProgramIndex,
+    allow_implicit_dotenv: bool,
 ) -> Option<(&'static str, String, Vec<CallEdge>)> {
-    if let Some(kind) = classify_side_effect_call(&top_edge.callee, &top_edge.arg_constants) {
+    let classify = |edge: &CallEdge| {
+        classify_side_effect_call(&edge.callee, &edge.arg_constants)
+            .filter(|kind| !(allow_implicit_dotenv && *kind == IMPLICIT_DOTENV))
+    };
+    if let Some(kind) = classify(top_edge) {
         return Some((kind, top_edge.callee.clone(), vec![top_edge.clone()]));
     }
 
@@ -155,7 +160,7 @@ fn find_transitive_side_effect(
             }
             let mut next_path = path.clone();
             next_path.push(edge.clone());
-            if let Some(kind) = classify_side_effect_call(&edge.callee, &edge.arg_constants) {
+            if let Some(kind) = classify(&edge) {
                 return Some((kind, edge.callee, next_path));
             }
             if index.entity_by_qname.contains_key(&edge.callee)
@@ -228,7 +233,7 @@ fn classify_side_effect_call(
     // Without a path or stream, python-dotenv searches upwards for a `.env` file.
     if matches!(callee, "dotenv.load_dotenv" | "dotenv.main.load_dotenv")
         && !arg_constants.iter().any(|(k, v)| {
-            matches!(k.as_str(), "0" | "1" | "dotenv_path" | "stream")
+            matches!(k.as_str(), "0" | "1" | "dotenv_path" | "stream" | "**")
                 && v.as_deref() != Some("None")
         })
     {

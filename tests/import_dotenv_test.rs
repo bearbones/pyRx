@@ -5,6 +5,17 @@ use std::fs;
 
 /// Modules reported for loading an unspecified `.env` file.
 fn reported(files: &[(&str, &str)]) -> Vec<String> {
+    let mut found = findings(files);
+    found.retain(|(kind, _)| kind == "implicit_dotenv_load");
+    found.into_iter().map(|(_, file)| file).collect()
+}
+
+fn kinds(files: &[(&str, &str)]) -> Vec<String> {
+    findings(files).into_iter().map(|(kind, _)| kind).collect()
+}
+
+/// Kind and file of every `import-side-effects` finding.
+fn findings(files: &[(&str, &str)]) -> Vec<(String, String)> {
     let dir = tempfile::tempdir().unwrap();
     fs::write(
         dir.path().join("pyproject.toml"),
@@ -27,8 +38,7 @@ fn reported(files: &[(&str, &str)]) -> Vec<String> {
     run_checks(&index, &config, None, None)
         .findings
         .iter()
-        .filter(|f| f.kind == "implicit_dotenv_load")
-        .map(|f| f.file.clone())
+        .map(|f| (f.kind.clone(), f.file.clone()))
         .collect()
 }
 
@@ -62,6 +72,7 @@ fn explicit_or_deferred_loading_is_accepted() {
         "load_dotenv('/etc/app/.env')",
         "load_dotenv(dotenv_path=HERE / '.env')",
         "load_dotenv(stream=HANDLE)",
+        "load_dotenv(**OPTIONS)",
         "def setup():\n    load_dotenv()",
         "if __name__ == '__main__':\n    load_dotenv()",
         "def load_dotenv():\n    return None\n\nload_dotenv()",
@@ -85,4 +96,28 @@ fn only_modules_loaded_by_other_code_are_reported() {
         package_importer,
     ];
     assert_eq!(reported(&files), ["pkg/settings.py"]);
+}
+
+#[test]
+fn importing_a_submodule_loads_its_package() {
+    let source = settings("load_dotenv()");
+    let files = [
+        ("pkg/__init__.py", &*source),
+        ("pkg/part.py", "VALUE = 1\n"),
+        ("app.py", "from pkg.part import VALUE\n"),
+    ];
+    assert_eq!(reported(&files), ["pkg/__init__.py"]);
+    let relative = [
+        ("pkg/__init__.py", &*source),
+        ("pkg/part.py", "VALUE = 1\n"),
+        ("pkg/other.py", "from .part import VALUE\n"),
+    ];
+    assert_eq!(reported(&relative), ["pkg/__init__.py"]);
+}
+
+#[test]
+fn an_accepted_load_does_not_hide_a_later_effect() {
+    let source = "import subprocess\nfrom dotenv import load_dotenv\n\n\
+        def setup():\n    load_dotenv()\n    subprocess.run(['true'])\n\nsetup()\n";
+    assert_eq!(kinds(&[("script.py", source)]), ["subprocess_execution"]);
 }

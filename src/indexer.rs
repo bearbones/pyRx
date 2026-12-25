@@ -2318,6 +2318,8 @@ impl<'a> ModuleAstIndexer<'a> {
                         passed_dict_keys.push((key_id, keys.iter().cloned().collect()));
                     }
                 }
+            } else {
+                arg_constants.push(("**".to_string(), None));
             }
         }
 
