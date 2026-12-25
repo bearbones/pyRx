@@ -52,6 +52,7 @@
 
 | Check | Default | Severity | Summary |
 | :--- | :---: | :---: | :--- |
+| [`request-path-traversal`](request-path-traversal.md) | `off` | `error` | File paths joined from request values, such as the filename of an upload, without a check that they stay inside the directory. |
 | [`signing-key-fallback`](signing-key-fallback.md) | `off` | `error` | Token, cookie and webhook signing keys that fall back to a string literal when an environment variable is unset. |
 | [`ssrf-dns-rebinding`](ssrf-dns-rebinding.md) | `off` | `warning` | URLs whose host is resolved and checked for private addresses, and then resolved again by the HTTP client. |
 

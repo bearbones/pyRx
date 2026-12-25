@@ -236,6 +236,22 @@ def issue(user: str) -> str:
     )
     .unwrap();
 
+    // request-path-traversal
+    fs::write(
+        pkg.join("uploads.py"),
+        r#"import os
+from fastapi import FastAPI, UploadFile
+
+app = FastAPI()
+
+@app.post("/files")
+async def upload(file: UploadFile) -> None:
+    with open(os.path.join("uploads", file.filename), "wb") as out:
+        out.write(await file.read())
+"#,
+    )
+    .unwrap();
+
     // ssrf-dns-rebinding
     fs::write(
         pkg.join("fetch.py"),

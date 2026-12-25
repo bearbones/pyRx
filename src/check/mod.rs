@@ -10,6 +10,7 @@ pub mod imports;
 pub mod reachability;
 mod read_loops;
 mod receive_buffers;
+mod request_paths;
 mod signing_keys;
 mod source;
 pub mod sprawl;
@@ -231,6 +232,13 @@ pub const ALL_CHECKS: &[CheckDescriptor] = &[
         description: "Entry points or lightweight modules that transitively import heavyweight packages at module load time",
     },
     // Category F: Trust Boundaries
+    CheckDescriptor {
+        name: "request-path-traversal",
+        category: "security",
+        default_enabled: false,
+        default_severity: CheckSeverity::Error,
+        description: "File paths joined from request values, such as an upload's filename, without a check that they stay inside the directory",
+    },
     CheckDescriptor {
         name: "signing-key-fallback",
         category: "security",
@@ -1161,6 +1169,12 @@ pub fn run_checks(
     }
 
     // Category F: Trust Boundaries
+    if cfg.enabled_checks.contains("request-path-traversal") {
+        let sev = cfg.severities["request-path-traversal"];
+        let (findings, unavailable) = request_paths::check(index, sev);
+        raw_findings.extend(findings);
+        check_failures.extend(unavailable);
+    }
     if cfg.enabled_checks.contains("signing-key-fallback") {
         let sev = cfg.severities["signing-key-fallback"];
         let (findings, unavailable) = signing_keys::check(index, sev);
