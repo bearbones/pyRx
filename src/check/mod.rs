@@ -7,6 +7,7 @@ pub mod exceptions;
 mod image_limit;
 mod impact;
 pub mod imports;
+mod json_contains;
 mod query_join;
 pub mod reachability;
 mod read_loops;
@@ -130,6 +131,13 @@ pub const ALL_CHECKS: &[CheckDescriptor] = &[
         default_enabled: false,
         default_severity: CheckSeverity::Warning,
         description: "key=value pairs joined with '&' around values that are not escaped",
+    },
+    CheckDescriptor {
+        name: "json-column-contains",
+        category: "sprawl",
+        default_enabled: false,
+        default_severity: CheckSeverity::Error,
+        description: "SQLAlchemy .contains({...}) on a JSON column, which compares text instead of testing containment",
     },
     // Category B: Whole-Program Reachability & Dead Subgraph Checks
     CheckDescriptor {
@@ -1071,6 +1079,12 @@ pub fn run_checks(
     if cfg.enabled_checks.contains("unescaped-query-join") {
         let sev = cfg.severities["unescaped-query-join"];
         let (findings, unavailable) = query_join::check(index, sev);
+        raw_findings.extend(findings);
+        check_failures.extend(unavailable);
+    }
+    if cfg.enabled_checks.contains("json-column-contains") {
+        let sev = cfg.severities["json-column-contains"];
+        let (findings, unavailable) = json_contains::check(index, sev);
         raw_findings.extend(findings);
         check_failures.extend(unavailable);
     }

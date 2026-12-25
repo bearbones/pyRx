@@ -13,6 +13,7 @@
 | [`dict-contract-mismatch`](dict-contract-mismatch.md) | `on` | `error` | Producer dict literal keys disagree with consumer subscript accesses (`d["k"]`) across module boundaries. |
 | [`uncentralized-env-access`](uncentralized-env-access.md) | `on` | `warning` | Scattered `os.environ` / `os.getenv` reads outside configuration modules, or conflicting defaults/casts across files *(legacy alias: `env-sprawl`)*. |
 | [`unescaped-query-join`](unescaped-query-join.md) | `off` | `warning` | `key=value` pairs joined with `&` around values that are not escaped, so one value can add or change pairs. |
+| [`json-column-contains`](json-column-contains.md) | `off` | `error` | SQLAlchemy `.contains()` with a dict or list on a `JSON` column, which compares text; only `JSONB` tests containment. |
 
 ### Category B — Whole-Program Reachability & Dead Subgraphs (`reachability`)
 
