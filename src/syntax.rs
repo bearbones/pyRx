@@ -1,0 +1,45 @@
+//! The one entry point for parsing Python source.
+use ruff_python_ast::{ModModule, PySourceType};
+use ruff_python_parser::{ParseError, ParseErrorType, parse_unchecked_source};
+
+/// Parses a module, accepting `match` as an identifier after a semicolon.
+///
+/// `ruff_python_parser` 0.16 reports `x = 1; match = 2` as a compound statement
+/// following a simple one, although it then parses `match` correctly as a name.
+/// Ruff fixed this in 0.17.4, so the correction can go once that parser is
+/// available.
+///
+/// The error cannot simply be dropped: the parser keeps one error per offset, so
+/// it may hide a real one, as in `x = 1; match() = 3`. Instead the source is
+/// parsed again with an ordinary name of the same length in those places, which
+/// reports what the first parse hid and rejects real `match` statements.
+pub(crate) fn parse_module(source: &str) -> Result<ModModule, ParseError> {
+    const KEYWORD: &str = "match";
+    const ORDINARY_NAME: &str = "matc_";
+
+    let parsed = parse_unchecked_source(source, PySourceType::Python);
+    let Some(first_error) = parsed.errors().first().cloned() else {
+        return Ok(parsed.into_syntax());
+    };
+    let mut renamed = source.to_string();
+    let mut found = false;
+    for error in parsed.errors() {
+        let start = usize::from(error.location.start());
+        if error.error == ParseErrorType::SimpleAndCompoundStatementOnSameLine
+            && source[start..].starts_with(KEYWORD)
+        {
+            renamed.replace_range(start..start + KEYWORD.len(), ORDINARY_NAME);
+            found = true;
+        }
+    }
+    if !found {
+        return Err(first_error);
+    }
+    match parse_unchecked_source(&renamed, PySourceType::Python)
+        .errors()
+        .first()
+    {
+        Some(error) => Err(error.clone()),
+        None => Ok(parsed.into_syntax()),
+    }
+}

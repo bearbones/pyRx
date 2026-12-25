@@ -1,8 +1,8 @@
 use crate::graph::ProgramIndex;
 use crate::model::*;
 use crate::snapshot::write_file_atomically;
+use crate::syntax::parse_module;
 use ruff_python_ast::{Expr, Stmt};
-use ruff_python_parser::parse_module;
 use ruff_text_size::Ranged;
 use serde::{Deserialize, Serialize};
 use similar::TextDiff;
@@ -380,8 +380,8 @@ fn split_call_callee_and_args(call_slice: &str) -> Option<(&str, &str)> {
 }
 
 fn has_top_level_import(source: &str, statement: &str) -> bool {
-    parse_module(source).is_ok_and(|parsed| {
-        parsed.syntax().body.iter().any(|stmt| {
+    parse_module(source).is_ok_and(|module| {
+        module.body.iter().any(|stmt| {
             matches!(stmt, Stmt::Import(_) | Stmt::ImportFrom(_))
                 && source[stmt.range().start().to_usize()..stmt.range().end().to_usize()].trim()
                     == statement
@@ -392,8 +392,7 @@ fn has_top_level_import(source: &str, statement: &str) -> bool {
 /// Finds the byte offset at the top of a Python module right after any shebang, encoding comment,
 /// module docstring, or `from __future__ import ...` statements.
 fn find_import_insertion_offset(source: &str) -> usize {
-    if let Ok(parsed) = parse_module(source) {
-        let module = parsed.into_syntax();
+    if let Ok(module) = parse_module(source) {
         let mut insert_after = 0usize;
         for line in source.split_inclusive('\n').take(2) {
             if line.starts_with("#!")
