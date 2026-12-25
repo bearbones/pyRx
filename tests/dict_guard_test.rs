@@ -122,6 +122,10 @@ fn paired_keys_are_related() {
     ));
     assert_required(&format!("{paired}if flag:\n    return data['key']"));
     assert_guarded(
+        "if ('key' in data) != ('use' in rows):\n    raise ValueError\nif 'use' in rows:\n    return data['key']",
+    );
+    assert_guarded("if ('key' in data) == True:\n    return data['key']");
+    assert_guarded(
         "if 'left' in data and 'key' not in data:\n    raise ValueError\nif 'left' in data:\n    return data['key']",
     );
     assert_required(
@@ -140,7 +144,18 @@ fn key_sets_and_get_lookups() {
     assert_guarded("if data.get('key') is None:\n    return 0\nreturn data['key']");
     assert_guarded("if data.get('key') == 'x':\n    return data['key']");
     assert_guarded("if isinstance(data.get('key'), str):\n    return data['key']");
+    assert_guarded("if len(data.get('key')):\n    return data['key']");
+    assert_required("if str(data.get('key')):\n    return data['key']");
+}
+
+#[test]
+fn setdefault_stores_the_key_where_it_runs() {
     assert_guarded("data.setdefault('key', 1)\nreturn data['key']");
+    assert_guarded(
+        "if flag:\n    data.setdefault('key', 1)\nelse:\n    data.setdefault('key', 2)\nreturn data['key']",
+    );
+    assert_required("if flag:\n    data.setdefault('key', 1)\nreturn data['key']");
+    assert_required("data.setdefault('key', data['key'])");
 }
 
 #[test]
@@ -149,6 +164,19 @@ fn key_error_handlers_make_a_key_optional() {
     assert_required("try:\n    return data['key']\nexcept KeyError:\n    raise ValueError");
     assert_required("try:\n    return data['key']\nexcept ValueError:\n    return None");
     assert_required("try:\n    pass\nexcept KeyError:\n    return data['key']");
+    assert_required(
+        "try:\n    return data['key']\nexcept KeyError:\n    raise\nexcept LookupError:\n    return None",
+    );
+    let call_result = |handler: &str| {
+        format!(
+            "def other():\n    return {{'x': 1}}\n{}",
+            body(&format!(
+                "try:\n    return other()['key']\nexcept {handler}:\n    return None"
+            ))
+        )
+    };
+    assert!(required_keys(&call_result("KeyError")).is_empty());
+    assert_eq!(required_keys(&call_result("ValueError")), ["key"]);
     let suppressed = body("with suppress(KeyError):\n    return data['key']");
     let suppressed = format!("from contextlib import suppress\n{suppressed}");
     assert!(required_keys(&suppressed).is_empty());
@@ -164,6 +192,32 @@ fn rebinding_a_name_drops_its_facts() {
     assert_eq!(required_keys(&source), ["key"]);
     assert_guarded("if 'key' not in data:\n    return 0\ndata = dict(data)\nreturn data['key']");
     assert_guarded("data = make()\nreturn data['key']");
+    assert_required("data: dict\nreturn data['key']");
+    let replaced = format!(
+        "def other(value):\n    return {{'x': 1}}\n{}",
+        body("if 'key' not in data:\n    return 0\ndata = other(data)\nreturn data['key']")
+    );
+    assert_eq!(required_keys(&replaced), ["key"]);
+}
+
+#[test]
+fn branches_start_from_the_same_binding() {
+    assert_guarded(
+        "if 'key' not in data:\n    data = make()\nelse:\n    return data['key']\nreturn data['key']",
+    );
+    assert_guarded("if 'key' not in data:\n    data = make()\nreturn data['key']");
+    assert_required("if flag:\n    data = make()\nreturn data['key']");
+    assert_guarded("if flag:\n    data = make()\nelse:\n    data = {}\nreturn data['key']");
+    assert_required("for data in rows:\n    pass\nreturn data['key']");
+    assert_guarded("for data in rows:\n    return data['key']");
+}
+
+#[test]
+fn nested_equivalences_stay_small() {
+    let nested = (0..40).fold("('k' in data)".to_string(), |inner, i| {
+        format!("({inner} != ('k{i}' in data))")
+    });
+    assert_required(&format!("if {nested}:\n    return data['key']"));
 }
 
 #[test]

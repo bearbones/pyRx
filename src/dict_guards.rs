@@ -14,6 +14,12 @@ type Versions = BTreeMap<String, u32>;
 /// Search steps allowed per query; an undecided query counts as guarded.
 const MAX_STEPS: u32 = 4096;
 
+/// Comparisons allowed inside one equivalence, whose formula doubles with each nesting level.
+const MAX_EQUIVALENCE_COMPARISONS: usize = 8;
+
+/// Size above which the merged state of several branches is dropped.
+const MAX_JOIN_SIZE: usize = 2048;
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Atom {
     var: String,
@@ -25,6 +31,8 @@ pub(crate) struct Atom {
 pub(crate) enum Fact {
     /// The key is present (`true`) or absent (`false`).
     Key(Atom, bool),
+    /// The name got another value on this path, so keys of the given version do not matter.
+    Rebound(String, u32),
     /// A condition that says nothing about keys.
     Free,
     All(Vec<Fact>),
@@ -52,11 +60,29 @@ impl Fact {
         Fact::Any(parts)
     }
 
-    fn mentions(&self, var: &str, version: u32) -> bool {
+    fn size(&self) -> usize {
         match self {
-            Fact::Key(atom, _) => atom.var == var && atom.version == version,
-            Fact::Free => false,
-            Fact::All(parts) | Fact::Any(parts) => parts.iter().any(|p| p.mentions(var, version)),
+            Fact::All(parts) | Fact::Any(parts) => 1 + parts.iter().map(Fact::size).sum::<usize>(),
+            _ => 1,
+        }
+    }
+
+    fn any_leaf(&self, test: &mut impl FnMut(&Fact) -> bool) -> bool {
+        match self {
+            Fact::All(parts) | Fact::Any(parts) => parts.iter().any(|p| p.any_leaf(test)),
+            leaf => test(leaf),
+        }
+    }
+
+    fn collect_atoms<'a>(&'a self, atoms: &mut BTreeSet<&'a Atom>) {
+        match self {
+            Fact::Key(atom, _) => {
+                atoms.insert(atom);
+            }
+            Fact::All(parts) | Fact::Any(parts) => {
+                parts.iter().for_each(|p| p.collect_atoms(atoms));
+            }
+            Fact::Rebound(..) | Fact::Free => {}
         }
     }
 }
@@ -74,6 +100,7 @@ fn condition(test: &Expr, outcome: bool, versions: &Versions) -> Fact {
             }
         }
         Expr::Named(n) => condition(&n.value, outcome, versions),
+        Expr::BooleanLiteral(b) if b.value != outcome => Fact::Any(Vec::new()),
         Expr::BinOp(b) if b.op == Operator::BitXor && is_boolean(&b.left) => {
             equivalence(&b.left, &b.right, !outcome, versions)
         }
@@ -121,6 +148,13 @@ pub(crate) struct Branch {
     rebound: BTreeSet<String>,
 }
 
+/// State at the end of a branch.
+pub(crate) struct Outcome {
+    facts: Vec<Fact>,
+    versions: Versions,
+    rebound: BTreeSet<String>,
+}
+
 impl KeyFlow {
     pub(crate) fn assume(&mut self, test: &Expr, outcome: bool) {
         self.assume_fact(condition(test, outcome, &self.versions));
@@ -130,6 +164,11 @@ impl KeyFlow {
         if fact != Fact::Free {
             self.facts.push(fact);
         }
+    }
+
+    /// `var[key]` was stored on the current path.
+    pub(crate) fn assume_key(&mut self, var: &str, key: &str) {
+        self.facts.push(present(atom(var, key, &self.versions)));
     }
 
     pub(crate) fn condition(&self, test: &Expr, outcome: bool) -> Fact {
@@ -144,18 +183,53 @@ impl KeyFlow {
         }
     }
 
-    /// Ends a branch and returns the facts established inside it. Bindings made in a branch
-    /// whose end is unreachable, or in a comprehension, are not visible afterwards.
-    pub(crate) fn leave(&mut self, branch: Branch, discard_bindings: bool) -> Vec<Fact> {
-        self.rebound = branch.rebound;
-        if discard_bindings {
-            self.versions = branch.versions;
+    /// Ends a branch and goes back to the state in which it started.
+    pub(crate) fn leave(&mut self, branch: Branch) -> Outcome {
+        Outcome {
+            facts: self.facts.split_off(branch.facts),
+            versions: std::mem::replace(&mut self.versions, branch.versions),
+            rebound: std::mem::replace(&mut self.rebound, branch.rebound),
         }
-        self.facts.split_off(branch.facts)
     }
 
-    pub(crate) fn restore(&mut self, facts: Vec<Fact>) {
-        self.facts.extend(facts);
+    /// Ends an operand that runs conditionally. Names it bound stay bound.
+    pub(crate) fn leave_operand(&mut self, branch: Branch) {
+        self.facts.truncate(branch.facts);
+    }
+
+    /// Continues from whichever of `outcomes` was reached.
+    pub(crate) fn join(&mut self, mut outcomes: Vec<Outcome>) {
+        if outcomes.len() == 1 {
+            let only = outcomes.remove(0);
+            self.facts.extend(only.facts);
+            self.versions = only.versions;
+            self.rebound = only.rebound;
+            return;
+        }
+        let is_new = |o: &Outcome, name: &str| o.versions.get(name) != self.versions.get(name);
+        let changed: BTreeSet<String> = outcomes
+            .iter()
+            .flat_map(|o| o.versions.keys().filter(|name| is_new(o, name)))
+            .cloned()
+            .collect();
+        let (always, sometimes): (Vec<String>, Vec<String>) = changed
+            .into_iter()
+            .partition(|name| outcomes.iter().all(|o| is_new(o, name)));
+        let paths = outcomes.iter_mut().map(|o| {
+            let mut facts = std::mem::take(&mut o.facts);
+            for name in sometimes.iter().filter(|name| is_new(o, name)) {
+                let version = self.versions.get(name).copied().unwrap_or(0);
+                facts.push(Fact::Rebound(name.clone(), version));
+            }
+            Fact::all(facts)
+        });
+        let merged = Fact::any(paths.collect::<Vec<_>>());
+        if merged.size() <= MAX_JOIN_SIZE {
+            self.assume_fact(merged);
+        }
+        for name in always {
+            self.rebind(&name);
+        }
     }
 
     pub(crate) fn rebind(&mut self, name: &str) {
@@ -176,33 +250,89 @@ impl KeyFlow {
         self.key_error_handlers -= 1;
     }
 
+    pub(crate) fn handles_key_error(&self) -> bool {
+        self.key_error_handlers > 0
+    }
+
     pub(crate) fn guards(&self, var: &str, key: &str) -> bool {
-        self.key_error_handlers > 0 || entails(&self.facts, var, key, &self.versions)
+        self.handles_key_error() || entails(&self.facts, var, key, &self.versions)
     }
 }
 
-/// Whether `expr` reads the name `var`.
-pub(crate) fn mentions_name(expr: &Expr, var: &str) -> bool {
-    any_over_expr(expr, |e| matches!(e, Expr::Name(n) if n.id.as_str() == var))
+/// Whether assigning `value` to `var` leaves every key that `var` had, as in `d = dict(d)`.
+pub(crate) fn keeps_keys(value: &Expr, var: &str) -> bool {
+    match value {
+        Expr::Name(n) => n.id.as_str() == var,
+        Expr::Named(n) => keeps_keys(&n.value, var),
+        Expr::BoolOp(b) => b.op == BoolOp::Or && keeps_keys(&b.values[0], var),
+        Expr::BinOp(b) => {
+            b.op == Operator::BitOr && (keeps_keys(&b.left, var) || keeps_keys(&b.right, var))
+        }
+        Expr::If(i) => keeps_keys(&i.body, var) && keeps_keys(&i.orelse, var),
+        Expr::Dict(d) => d
+            .items
+            .iter()
+            .any(|item| item.key.is_none() && keeps_keys(&item.value, var)),
+        Expr::Call(call) => {
+            let args = &call.arguments.args;
+            let name = match &*call.func {
+                Expr::Attribute(a) if a.attr.id.as_str() == "copy" && args.is_empty() => {
+                    return keeps_keys(&a.value, var);
+                }
+                Expr::Attribute(a) => a.attr.id.as_str(),
+                Expr::Name(n) => n.id.as_str(),
+                _ => return false,
+            };
+            let copied = match name {
+                "dict" | "OrderedDict" | "copy" | "deepcopy" => args.first(),
+                "cast" => args.get(1),
+                _ => None,
+            };
+            copied.is_some_and(|arg| keeps_keys(arg, var))
+        }
+        _ => false,
+    }
 }
 
 /// Whether `facts` entail that `var[key]` exists.
 fn entails(facts: &[Fact], var: &str, key: &str, versions: &Versions) -> bool {
     let goal = atom(var, key, versions);
-    let relevant: Vec<&Fact> = facts
-        .iter()
-        .filter(|f| f.mentions(var, goal.version))
-        .collect();
+    let relevant = connected(facts, &goal);
     if relevant.is_empty() {
         return false;
     }
     let assigned = BTreeMap::from([(&goal, false)]);
     let mut steps = MAX_STEPS;
-    !satisfiable(relevant, Vec::new(), assigned, &mut steps)
+    !satisfiable(&goal, relevant, Vec::new(), assigned, &mut steps)
+}
+
+/// The facts that can bear on `goal`, directly or through keys they share.
+fn connected<'a>(facts: &'a [Fact], goal: &Atom) -> Vec<&'a Fact> {
+    let mut rest: Vec<&Fact> = facts.iter().collect();
+    let mut found = Vec::new();
+    let mut atoms: BTreeSet<&Atom> = BTreeSet::new();
+    loop {
+        let (linked, unlinked): (Vec<&Fact>, Vec<&Fact>) = rest.into_iter().partition(|fact| {
+            // An empty `Any` marks an unreachable path.
+            **fact == Fact::Any(Vec::new())
+                || fact.any_leaf(&mut |leaf| match leaf {
+                    Fact::Key(atom, _) => atom == goal || atoms.contains(atom),
+                    Fact::Rebound(var, version) => *var == goal.var && *version == goal.version,
+                    _ => false,
+                })
+        });
+        if linked.is_empty() {
+            return found;
+        }
+        linked.iter().for_each(|f| f.collect_atoms(&mut atoms));
+        found.extend(linked);
+        rest = unlinked;
+    }
 }
 
 /// Tableau search. Unconstrained conditions were removed when the facts were built.
 fn satisfiable<'a>(
+    goal: &Atom,
     mut todo: Vec<&'a Fact>,
     mut choices: Vec<&'a [Fact]>,
     mut assigned: BTreeMap<&'a Atom, bool>,
@@ -212,6 +342,11 @@ fn satisfiable<'a>(
         match fact {
             Fact::Key(atom, value) => {
                 if *assigned.entry(atom).or_insert(*value) != *value {
+                    return false;
+                }
+            }
+            Fact::Rebound(var, version) => {
+                if goal.var == *var && goal.version == *version {
                     return false;
                 }
             }
@@ -228,7 +363,7 @@ fn satisfiable<'a>(
             return false;
         }
         *steps -= 1;
-        if satisfiable(vec![part], choices.clone(), assigned.clone(), steps) {
+        if satisfiable(goal, vec![part], choices.clone(), assigned.clone(), steps) {
             return true;
         }
     }
@@ -290,6 +425,7 @@ fn comparison(left: &Expr, op: CmpOp, right: &Expr, outcome: bool, versions: &Ve
         };
     }
     // A comparison that `None` could not satisfy shows that `d.get("k")` found the key.
+    // Names are presumed to hold something else: `d.get("k") == kind` is written as a guard.
     let mut known = Vec::new();
     for (side, other) in [(left, right), (right, left)] {
         let excludes_none = match op {
@@ -309,6 +445,16 @@ fn comparison(left: &Expr, op: CmpOp, right: &Expr, outcome: bool, versions: &Ve
 }
 
 fn equivalence(left: &Expr, right: &Expr, same: bool, versions: &Versions) -> Fact {
+    let mut comparisons = 0;
+    let too_large = [left, right].into_iter().any(|side| {
+        any_over_expr(side, |e| {
+            comparisons += usize::from(e.is_compare_expr());
+            comparisons > MAX_EQUIVALENCE_COMPARISONS
+        })
+    });
+    if too_large {
+        return Fact::Free;
+    }
     Fact::any([true, false].map(|value| {
         Fact::all([
             condition(left, value, versions),
@@ -319,7 +465,7 @@ fn equivalence(left: &Expr, right: &Expr, same: bool, versions: &Versions) -> Fa
 
 fn is_boolean(expr: &Expr) -> bool {
     match expr {
-        Expr::Compare(_) => true,
+        Expr::Compare(_) | Expr::BooleanLiteral(_) => true,
         Expr::UnaryOp(u) => u.op == UnaryOp::Not,
         Expr::BoolOp(b) => b.values.iter().all(is_boolean),
         _ => false,
@@ -431,8 +577,16 @@ fn value_reads(expr: &Expr, versions: &Versions) -> Vec<Atom> {
         Expr::Subscript(s) => value_reads(&s.value, versions),
         Expr::Call(c) => {
             let mut out = value_reads(&c.func, versions);
-            for arg in &c.arguments.args {
-                out.extend(value_reads(arg, versions));
+            // `str(None)` is truthy; these are false for `None` or reject it.
+            let needs_value = matches!(&*c.func, Expr::Name(f) if matches!(
+                f.id.as_str(),
+                "len" | "int" | "float" | "bool" | "isinstance" | "callable" | "any" | "all"
+                    | "sum" | "min" | "max" | "set" | "list" | "tuple" | "dict" | "sorted"
+            ));
+            if needs_value {
+                if let Some(arg) = c.arguments.args.first() {
+                    out.extend(value_reads(arg, versions));
+                }
             }
             out
         }

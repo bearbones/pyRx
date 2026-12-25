@@ -45,7 +45,7 @@ if ("a" in d) != ("k" in d): raise ...      # then `if "a" in d:` also guards d[
 if "k" in d or flag: d["k"]                 # reported: flag alone allows a missing key
 ```
 
-Conditions come from `if`/`elif`/`else`, `while`, `assert`, comprehension filters, conditional expressions and `match` guards. After an `if`, a branch that ends in `return`, `raise`, `continue`, `break`, `sys.exit()`, or a call to a function in the same module that always raises is ruled out. Facts end when the variable is bound to an unrelated value.
+Conditions come from `if`/`elif`/`else`, `while`, `assert`, comprehension filters, conditional expressions and `match` guards. After an `if`, a branch that ends in `return`, `raise`, `continue`, `break`, `sys.exit()`, or a call to a function in the same module that always raises is ruled out. When a name is bound to another value, facts about the old value end, and later accesses are no longer attributed to the parameter; `d = dict(d)`, `d = d or {}` and similar copies keep them. `d.get("k") == x` counts as a guard, on the presumption that `x` is not `None`.
 
 ## Configuration & Suppression
 

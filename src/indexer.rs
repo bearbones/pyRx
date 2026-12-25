@@ -1,4 +1,4 @@
-use crate::dict_guards::{Branch, Fact, KeyFlow, mentions_name};
+use crate::dict_guards::{Branch, Fact, KeyFlow, Outcome, keeps_keys};
 use crate::model::*;
 use crate::syntax::parse_module;
 use crate::workspace::{SourceModule, WorkspaceConfig, resolve_relative_import};
@@ -709,7 +709,15 @@ impl<'a> ModuleAstIndexer<'a> {
                     }
                 }
 
-                self.join_branches(&tests, outcomes);
+                if if_stmt
+                    .elif_else_clauses
+                    .last()
+                    .is_none_or(|c| c.test.is_some())
+                {
+                    let rejected = tests.into_iter().map(|(_, no)| no);
+                    outcomes.push(self.visit_branch(&[], rejected));
+                }
+                self.join_branches(outcomes);
             }
             Stmt::With(with_stmt) => {
                 let (line, _) = self.line_col(with_stmt.range.start());
@@ -764,7 +772,14 @@ impl<'a> ModuleAstIndexer<'a> {
                     .items
                     .iter()
                     .any(|item| self.suppresses_key_error(&item.context_expr));
-                self.visit_handled_suite(&with_stmt.body, suppresses);
+                if suppresses {
+                    // The body may stop early, so nothing it establishes can be relied on.
+                    let branch = self.current_scope().key_flow.enter();
+                    self.visit_handled_suite(&with_stmt.body, true);
+                    self.current_scope_mut().key_flow.leave(branch);
+                } else {
+                    self.visit_handled_suite(&with_stmt.body, false);
+                }
                 if self.contexts.len() == contexts_before && !self.with_stack.is_empty() {
                     let (_, col) = self.line_col(with_stmt.range.start());
                     let context_id = self.contexts.len() as u32;
@@ -838,36 +853,37 @@ impl<'a> ModuleAstIndexer<'a> {
                     line: try_line,
                 });
                 let handles_key_error = self.try_stack.last().is_some_and(|scope| {
-                    scope
-                        .handlers
-                        .iter()
-                        .any(|h| !h.rethrows && h.caught_types.iter().any(|t| is_key_error_type(t)))
+                    let catches = |h: &&HandlerScope| {
+                        h.is_bare_except || h.caught_types.iter().any(|t| catches_key_error(t))
+                    };
+                    scope.handlers.iter().find(catches).is_some_and(|h| {
+                        !h.rethrows && h.caught_types.iter().any(|t| is_key_error_type(t))
+                    })
                 });
                 let branch = self.current_scope().key_flow.enter();
                 self.visit_handled_suite(&try_stmt.body, handles_key_error);
                 self.try_stack.pop();
-                let mut completed = self.current_scope_mut().key_flow.leave(branch, false);
-                let mut handlers_exit = true;
+                for s in &try_stmt.orelse {
+                    self.visit_stmt(s);
+                }
+                let completed = self.current_scope_mut().key_flow.leave(branch);
+                let exits = self.suite_exits(&try_stmt.body) || self.suite_exits(&try_stmt.orelse);
+                let mut outcomes = vec![(!exits).then_some(completed)];
 
                 for h in &try_stmt.handlers {
                     let ExceptHandler::ExceptHandler(eh) = h;
                     if let Some(ty) = &eh.type_ {
                         self.visit_expr(ty);
                     }
-                    handlers_exit &= self.visit_branch(&eh.body, []).is_none();
+                    outcomes.push(self.visit_branch(&eh.body, []));
                 }
+                // `finally` also runs when no branch completed, so it relies on none of them.
                 let branch = self.current_scope().key_flow.enter();
-                self.current_scope_mut().key_flow.restore(completed);
-                for s in &try_stmt.orelse {
-                    self.visit_stmt(s);
-                }
-                completed = self.current_scope_mut().key_flow.leave(branch, false);
                 for s in &try_stmt.finalbody {
                     self.visit_stmt(s);
                 }
-                if handlers_exit {
-                    self.current_scope_mut().key_flow.restore(completed);
-                }
+                self.current_scope_mut().key_flow.leave(branch);
+                self.join_branches(outcomes);
             }
             Stmt::Raise(raise_stmt) => {
                 let (line, col) = self.line_col(raise_stmt.range.start());
@@ -917,7 +933,10 @@ impl<'a> ModuleAstIndexer<'a> {
                         .var_types
                         .insert(n.id.to_string(), ann_type);
                 }
-                self.visit_assign_target(&ann.target, ann.value.as_deref());
+                // `data: dict` alone declares a type and leaves the value untouched.
+                if ann.value.is_some() || !ann.target.is_name_expr() {
+                    self.visit_assign_target(&ann.target, ann.value.as_deref());
+                }
             }
             Stmt::AugAssign(aug) => {
                 self.in_mutation_target += 1;
@@ -928,8 +947,10 @@ impl<'a> ModuleAstIndexer<'a> {
             Stmt::For(for_stmt) => {
                 self.visit_expr(&for_stmt.target);
                 self.visit_expr(&for_stmt.iter);
+                let branch = self.current_scope().key_flow.enter();
                 self.rebind_target(&for_stmt.target);
                 self.visit_branch(&for_stmt.body, []);
+                self.current_scope_mut().key_flow.leave(branch);
                 self.visit_branch(&for_stmt.orelse, []);
             }
             Stmt::While(while_stmt) => {
@@ -1005,8 +1026,7 @@ impl<'a> ModuleAstIndexer<'a> {
         match target {
             Expr::Name(n) => {
                 let var = n.id.to_string();
-                // `d = dict(d)` and `d = d or {}` keep the keys already known.
-                if !value.is_some_and(|val| mentions_name(val, &var)) {
+                if !value.is_some_and(|val| keeps_keys(val, &var)) {
                     self.current_scope_mut().key_flow.rebind(&var);
                 }
                 if let Some(val) = value {
@@ -1744,6 +1764,17 @@ impl<'a> ModuleAstIndexer<'a> {
                     self.visit_expr(&kw.value);
                     self.check_higher_order_arg(&kw.value);
                 }
+                if let Expr::Attribute(attr) = &*call.func {
+                    if let (Expr::Name(n), "setdefault", Some(key)) = (
+                        &*attr.value,
+                        attr.attr.id.as_str(),
+                        call.arguments.args.first().and_then(extract_string_literal),
+                    ) {
+                        self.current_scope_mut()
+                            .key_flow
+                            .assume_key(n.id.as_str(), &key);
+                    }
+                }
                 self.cast_context = prev_cast;
                 self.await_depth = enclosing_await_depth;
             }
@@ -1809,7 +1840,10 @@ impl<'a> ModuleAstIndexer<'a> {
                                     });
                                 }
                             }
-                        } else if let Expr::Call(inner_call) = &*sub.value {
+                        } else if let (Expr::Call(inner_call), false) = (
+                            &*sub.value,
+                            self.current_scope().key_flow.handles_key_error(),
+                        ) {
                             let origin = self.resolve_expr_callee(&inner_call.func);
                             let (line, col) = self.line_col(sub.range.start());
                             self.current_scope_mut().dict_accesses.push(DictAccessSite {
@@ -1937,7 +1971,7 @@ impl<'a> ModuleAstIndexer<'a> {
                     self.visit_expr(v);
                     self.current_scope_mut().key_flow.assume(v, continues_on);
                 }
-                self.current_scope_mut().key_flow.leave(branch, false);
+                self.current_scope_mut().key_flow.leave_operand(branch);
             }
             Expr::Named(n) => {
                 self.visit_expr(&n.value);
@@ -1999,12 +2033,12 @@ impl<'a> ModuleAstIndexer<'a> {
             Expr::ListComp(c) => {
                 let branch = self.enter_generators(&c.generators);
                 self.visit_expr(&c.elt);
-                self.current_scope_mut().key_flow.leave(branch, true);
+                self.current_scope_mut().key_flow.leave(branch);
             }
             Expr::SetComp(c) => {
                 let branch = self.enter_generators(&c.generators);
                 self.visit_expr(&c.elt);
-                self.current_scope_mut().key_flow.leave(branch, true);
+                self.current_scope_mut().key_flow.leave(branch);
             }
             Expr::DictComp(c) => {
                 let branch = self.enter_generators(&c.generators);
@@ -2012,12 +2046,12 @@ impl<'a> ModuleAstIndexer<'a> {
                     self.visit_expr(k);
                 }
                 self.visit_expr(&c.value);
-                self.current_scope_mut().key_flow.leave(branch, true);
+                self.current_scope_mut().key_flow.leave(branch);
             }
             Expr::Generator(c) => {
                 let branch = self.enter_generators(&c.generators);
                 self.visit_expr(&c.elt);
-                self.current_scope_mut().key_flow.leave(branch, true);
+                self.current_scope_mut().key_flow.leave(branch);
             }
             Expr::Compare(cmp) => {
                 for op in &cmp.operands {
@@ -2232,19 +2266,6 @@ impl<'a> ModuleAstIndexer<'a> {
                         }
                     }
                 }
-            }
-        }
-
-        // `d.setdefault("key", ...)` stores the key when it is missing
-        if let Expr::Attribute(attr) = &*call.func {
-            if let (Expr::Name(n), "setdefault", Some(key)) = (
-                &*attr.value,
-                attr.attr.id.as_str(),
-                call.arguments.args.first().and_then(extract_string_literal),
-            ) {
-                self.current_scope_mut()
-                    .guarded_dict_keys
-                    .insert((n.id.to_string(), key));
             }
         }
 
@@ -2613,13 +2634,13 @@ impl<'a> ModuleAstIndexer<'a> {
         (flow.condition(test, true), flow.condition(test, false))
     }
 
-    /// Visits a suite that may not run. Returns the key facts that hold at its end,
-    /// or `None` when control never reaches the end.
+    /// Visits a suite that may not run. Returns the state at its end, or `None` when control
+    /// never gets there.
     fn visit_branch(
         &mut self,
         body: &[Stmt],
         assumed: impl IntoIterator<Item = Fact>,
-    ) -> Option<Vec<Fact>> {
+    ) -> Option<Outcome> {
         let asserted = self.guard_stack.len();
         let branch = self.current_scope().key_flow.enter();
         for fact in assumed {
@@ -2630,34 +2651,20 @@ impl<'a> ModuleAstIndexer<'a> {
         }
         self.guard_stack.truncate(asserted);
         let exits = self.suite_exits(body);
-        let facts = self.current_scope_mut().key_flow.leave(branch, exits);
-        (!exits).then_some(facts)
+        let outcome = self.current_scope_mut().key_flow.leave(branch);
+        (!exits).then_some(outcome)
     }
 
-    /// Keeps what must hold after an `if` statement: no exiting branch was taken, and when a
-    /// single branch falls through, everything known at its end. `outcomes` has one entry per
-    /// branch in order; an `else` branch has no test of its own.
-    fn join_branches(&mut self, tests: &[(Fact, Fact)], outcomes: Vec<Option<Vec<Fact>>>) {
-        let has_else = outcomes.len() > tests.len();
-        let flow = &mut self.current_scope_mut().key_flow;
-        for (i, _) in outcomes.iter().enumerate().filter(|(_, o)| o.is_none()) {
-            let earlier = tests.iter().take(i).map(|(yes, _)| yes.clone());
-            let own = tests.get(i).map(|(_, no)| no.clone());
-            flow.assume_fact(Fact::any(own.into_iter().chain(earlier)));
-        }
-        if has_else {
-            let mut reachable = outcomes.into_iter().flatten();
-            if let (Some(facts), None) = (reachable.next(), reachable.next()) {
-                flow.restore(facts);
-            }
-        }
+    fn join_branches(&mut self, outcomes: Vec<Option<Outcome>>) {
+        let reachable = outcomes.into_iter().flatten().collect();
+        self.current_scope_mut().key_flow.join(reachable);
     }
 
     fn visit_expr_assuming(&mut self, expr: &Expr, fact: Fact) {
         let branch = self.current_scope().key_flow.enter();
         self.current_scope_mut().key_flow.assume_fact(fact);
         self.visit_expr(expr);
-        self.current_scope_mut().key_flow.leave(branch, false);
+        self.current_scope_mut().key_flow.leave_operand(branch);
     }
 
     /// Visits comprehension clauses; the caller visits the element and then leaves the branch.
@@ -2737,6 +2744,10 @@ impl<'a> ModuleAstIndexer<'a> {
             "sys.exit" | "os._exit" | "exit" | "quit" | "pytest.fail" | "pytest.skip"
         ) || self.raising_functions.contains(&callee)
     }
+}
+
+fn catches_key_error(name: &str) -> bool {
+    is_key_error_type(name) || matches!(name, "Exception" | "BaseException")
 }
 
 fn is_key_error_type(name: &str) -> bool {
