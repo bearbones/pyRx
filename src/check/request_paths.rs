@@ -6,16 +6,17 @@
 use super::evidence::EvidenceStep;
 use super::source::{Sources, dotted, suites};
 use super::syntax::{
-    Class, Function, Program, Scope, argument, calls, expressions, for_each_stmt, keyword,
-    last_overwrite, mentions, string_literal, subexpressions,
+    Function, Program, Scope, argument, calls, expressions, for_each_stmt, keyword, last_overwrite,
+    mentions, string_literal, subexpressions,
 };
 use super::{CheckSeverity, Finding};
 use crate::graph::ProgramIndex;
 use crate::model::EdgeConfidence;
 use ruff_python_ast::{
-    CmpOp, Expr, ExprCall, InterpolatedStringElement, Operator, ParameterWithDefault, Stmt, StmtIf,
+    CmpOp, Expr, ExprCall, InterpolatedStringElement, Operator, ParameterWithDefault, Stmt,
+    StmtAssert, StmtIf, StmtWhile,
 };
-use ruff_text_size::Ranged;
+use ruff_text_size::{Ranged, TextRange, TextSize};
 use std::collections::{BTreeMap, BTreeSet};
 
 const CHECK: &str = "request-path-traversal";
@@ -72,24 +73,47 @@ struct Paths<'a> {
     program: &'a Program<'a>,
     /// Parameters of route handlers that take any text from the request.
     route_params: BTreeMap<&'a str, BTreeSet<&'a str>>,
-    /// Names by function that are tested, looked up or sanitized.
-    guarded: BTreeMap<&'a str, BTreeSet<String>>,
+    /// Loops of each function.
+    loops: BTreeMap<&'a str, Vec<TextRange>>,
+    /// Names by function that are tested, looked up or sanitized, and where.
+    guarded: BTreeMap<&'a str, Guards>,
     /// Parts of the path that a function returns, and whether they are joined.
-    returned: BTreeMap<&'a str, BTreeMap<(Origin<'a>, bool), Steps>>,
+    returned: BTreeMap<&'a str, Returned<'a>>,
 }
 
+/// Ends of the guards of each name.
+type Guards = BTreeMap<String, BTreeSet<TextSize>>;
+/// Values that a call passes, by parameter.
+type Arguments<'a> = Vec<(&'a str, &'a Expr)>;
+type Returned<'a> = BTreeMap<(Origin<'a>, bool), Steps<'a>>;
+
 /// Calls and expressions that a value passes on its way to a file operation, last first.
-type Steps = Vec<EvidenceStep>;
+type Steps<'a> = Vec<Step<'a>>;
+
+#[derive(Clone)]
+enum Step<'a> {
+    At(EvidenceStep),
+    /// The steps to a returned part of a function. Helpers that call each other share them.
+    Returned(&'a str, (Origin<'a>, bool)),
+}
 
 impl<'a> Paths<'a> {
     fn new(program: &'a Program<'a>) -> Self {
         let mut paths = Self {
             program,
             route_params: BTreeMap::new(),
+            loops: BTreeMap::new(),
             guarded: BTreeMap::new(),
             returned: BTreeMap::new(),
         };
         for (name, function) in &program.functions {
+            let mut loops = Vec::new();
+            for_each_stmt(&function.def.body, &mut |stmt| {
+                if matches!(stmt, Stmt::For(_) | Stmt::While(_)) {
+                    loops.push(stmt.range());
+                }
+            });
+            paths.loops.insert(name, loops);
             if let Some(params) = route_params(program, function) {
                 paths.route_params.insert(name, params);
             }
@@ -117,7 +141,7 @@ impl<'a> Paths<'a> {
                         let mut names = BTreeSet::new();
                         self.path_names(function.scope(), value, &mut names);
                         if !names.is_empty() {
-                            passes.push((name.as_str(), callee.qname.as_str(), param, names));
+                            passes.push((name.as_str(), callee, param, names, call.end()));
                         }
                     }
                 }
@@ -125,11 +149,11 @@ impl<'a> Paths<'a> {
         }
         loop {
             let mut changed = false;
-            for (caller, callee, param, names) in &passes {
-                if self.guarded[callee].contains(*param) {
+            for (caller, callee, param, names, end) in &passes {
+                if self.guarded[callee.qname.as_str()].contains_key(*param) {
                     let guarded = self.guarded.get_mut(caller).unwrap();
                     for name in names {
-                        changed |= guarded.insert(name.clone());
+                        changed |= guarded.entry(name.clone()).or_default().insert(*end);
                     }
                 }
             }
@@ -146,7 +170,7 @@ impl<'a> Paths<'a> {
                 let mut found = BTreeMap::new();
                 for value in self.program.returned(function).into_iter().flatten() {
                     for (origin, joined, mut steps) in self.trace(function.scope(), value, false) {
-                        steps.insert(0, step(function.scope(), value, "return"));
+                        steps.insert(0, Step::At(step(function.scope(), value, "return")));
                         found.entry((origin, joined)).or_insert(steps);
                     }
                 }
@@ -187,7 +211,7 @@ impl<'a> Paths<'a> {
                 }
             }
         }
-        let mut found: BTreeMap<RequestValue, BTreeMap<Sink, Steps>> = BTreeMap::new();
+        let mut found: BTreeMap<RequestValue, BTreeMap<Sink, Steps<'a>>> = BTreeMap::new();
         let mut seen = BTreeSet::new();
         while let Some((scope, path, joined, sink, after)) = pending.pop() {
             for (origin, joined, mut steps) in self.trace(scope, path, joined) {
@@ -211,7 +235,7 @@ impl<'a> Paths<'a> {
                             let mut bound = bound.iter();
                             if let Some((_, value)) = bound.find(|(name, _)| *name == param) {
                                 let mut steps = steps.clone();
-                                steps.push(step(*caller, *call, qname));
+                                steps.push(Step::At(step(*caller, *call, qname)));
                                 pending.push((*caller, value, joined, sink.clone(), steps));
                             }
                         }
@@ -221,8 +245,86 @@ impl<'a> Paths<'a> {
         }
         found
             .into_iter()
-            .map(|(value, sinks)| finding(value, sinks, severity))
+            .map(|(value, sinks)| self.finding(value, sinks, severity))
             .collect()
+    }
+
+    fn finding(
+        &self,
+        value: RequestValue,
+        sinks: BTreeMap<Sink, Steps<'a>>,
+        severity: CheckSeverity,
+    ) -> Finding {
+        let (first, _) = sinks.first_key_value().unwrap();
+        let others = match sinks.len() - 1 {
+            0 => String::new(),
+            1 => " and 1 other place".to_string(),
+            n => format!(" and {n} other places"),
+        };
+        let mut finding = Finding::new(
+            CHECK,
+            "request_path_traversal",
+            severity,
+            &first.file,
+            first.line,
+            first.column,
+            &first.function,
+            vec![
+                first.function.clone(),
+                value.function.clone(),
+                value.text.clone(),
+            ],
+            format!(
+                "{}() uses a path that contains '{}' from a request ({}:{}){others}, and nothing checks that the path stays inside its directory; a value with '../' or an absolute path reaches other files",
+                first.api, value.text, value.file, value.line,
+            ),
+            None,
+        );
+        let source = EvidenceStep {
+            caller: value.function,
+            callee: value.text,
+            file: value.file,
+            line: value.line,
+            column: value.column,
+            confidence: EdgeConfidence::Plausible,
+        };
+        finding.evidence = vec![source];
+        for (sink, steps) in sinks {
+            // Two operations can share the first calls.
+            for step in self.expand(steps).into_iter().rev() {
+                if !finding.evidence.contains(&step) {
+                    finding.evidence.push(step);
+                }
+            }
+            finding.evidence.push(EvidenceStep {
+                caller: sink.function,
+                callee: sink.api,
+                file: sink.file,
+                line: sink.line,
+                column: sink.column,
+                confidence: EdgeConfidence::Plausible,
+            });
+        }
+        finding
+    }
+
+    /// The calls and expressions behind `steps`, each once.
+    fn expand(&self, steps: Steps<'a>) -> Vec<EvidenceStep> {
+        let mut found = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut pending = Vec::from_iter(steps.into_iter().rev());
+        while let Some(step) = pending.pop() {
+            match step {
+                Step::At(step) => found.push(step),
+                Step::Returned(function, part) => {
+                    let inner = self.returned.get(function).and_then(|all| all.get(&part));
+                    if seen.insert((function, part)) {
+                        pending.extend(inner.into_iter().flatten().rev().cloned());
+                    }
+                }
+            }
+        }
+        found
     }
 
     /// Origins of the parts of a path, whether each follows a join, and the steps to them.
@@ -231,12 +333,15 @@ impl<'a> Paths<'a> {
         scope: Scope<'a>,
         path: &'a Expr,
         joined: bool,
-    ) -> Vec<(Origin<'a>, bool, Steps)> {
+    ) -> Vec<(Origin<'a>, bool, Steps<'a>)> {
         let mut found = Vec::new();
         let mut pending = vec![(path, joined, Steps::new())];
         let mut seen = BTreeSet::new();
+        // Guards of the next round of a loop come later in the text.
+        let end = self.loop_end(scope, path).unwrap_or(path.end());
         while let Some((expr, joined, steps)) = pending.pop() {
-            if !seen.insert((std::ptr::from_ref(expr), joined)) || self.is_guarded(scope, expr) {
+            if !seen.insert((std::ptr::from_ref(expr), joined)) || self.is_guarded(scope, expr, end)
+            {
                 continue;
             }
             if self.is_request_value(scope, expr) {
@@ -258,10 +363,11 @@ impl<'a> Paths<'a> {
                 }
             }
             if let Some((callee, bound, returned)) = self.returned_by(scope, expr) {
-                for ((origin, joins), inner) in returned {
+                for (origin, joins) in returned.keys() {
                     let mut steps = steps.clone();
-                    steps.push(step(scope, expr, &callee.qname));
-                    steps.extend(inner.iter().cloned());
+                    steps.push(Step::At(step(scope, expr, &callee.qname)));
+                    let part = (origin.clone(), *joins);
+                    steps.push(Step::Returned(callee.qname.as_str(), part));
                     let joined = joined || *joins;
                     match origin {
                         Origin::Request(_) => found.push((origin.clone(), joined, steps)),
@@ -281,26 +387,50 @@ impl<'a> Paths<'a> {
     }
 
     /// The project function that `expr` calls, its arguments, and the parts of its result.
-    #[allow(clippy::type_complexity)]
     fn returned_by(
         &self,
         scope: Scope<'a>,
         expr: &'a Expr,
-    ) -> Option<(
-        &'a Function<'a>,
-        Vec<(&'a str, &'a Expr)>,
-        &BTreeMap<(Origin<'a>, bool), Steps>,
-    )> {
+    ) -> Option<(&'a Function<'a>, Arguments<'a>, &Returned<'a>)> {
         let (callee, bound) = self.program.run_by(scope, expr.as_call_expr()?)?;
         let returned = self.returned.get(callee.qname.as_str())?;
         Some((callee, bound, returned))
     }
 
-    fn is_guarded(&self, scope: Scope, expr: &Expr) -> bool {
-        let guarded = scope
-            .function
-            .and_then(|function| self.guarded.get(function.qname.as_str()));
-        guarded.is_some_and(|names| dotted(expr).is_some_and(|name| names.contains(&name)))
+    /// Whether something tests the value of `expr` before the position `end`.
+    fn is_guarded(&self, scope: Scope<'a>, expr: &'a Expr, end: TextSize) -> bool {
+        let Some(function) = scope.function else {
+            return false;
+        };
+        let guards = self.guarded.get(function.qname.as_str());
+        let guards = guards.filter(|guards| !guards.is_empty());
+        let Some(guards) = guards.and_then(|guards| guards.get(&self.identity(scope, expr)?))
+        else {
+            return false;
+        };
+        // A guard of an earlier value of the same name does not count.
+        let replaced = match expr {
+            Expr::Name(name) => last_overwrite(function, name).map(Ranged::start),
+            _ => None,
+        };
+        let mut guards = guards.iter();
+        guards.any(|guard| *guard <= end && replaced.is_none_or(|start| start < *guard))
+    }
+
+    /// End of the outermost loop around `node`.
+    fn loop_end(&self, scope: Scope, node: &impl Ranged) -> Option<TextSize> {
+        let loops = self.loops.get(scope.function?.qname.as_str())?.iter();
+        let mut around = loops.filter(|at| at.contains_range(node.range()));
+        around.next().map(|at| at.end())
+    }
+
+    /// A name for the value of `expr`: `path`, `file.filename` or `request.args["name"]`.
+    fn identity(&self, scope: Scope<'a>, expr: &'a Expr) -> Option<String> {
+        dotted(expr).or_else(|| {
+            let is_item = expr.is_subscript_expr() || expr.is_call_expr();
+            (is_item && self.is_request_value(scope, expr))
+                .then(|| scope.module.text_of(expr).to_string())
+        })
     }
 
     /// Expressions whose text is kept in the path that `expr` evaluates to, and whether
@@ -319,7 +449,15 @@ impl<'a> Paths<'a> {
                     at.function.map(|f| &f.qname) == scope.function.map(|f| &f.qname)
                 });
                 let (values, _) = same_function.unwrap_or((&[], scope));
-                values.iter().map(|value| (*value, false)).collect()
+                // Only the assignments that can reach this read.
+                let function = scope.function;
+                let replaced = function.and_then(|function| last_overwrite(function, name));
+                let in_loop = self.loop_end(scope, expr).is_some();
+                let reaching = values.iter().filter(|value| {
+                    replaced.is_none_or(|stmt| value.start() >= stmt.start())
+                        && (in_loop || function.is_none() || value.end() <= name.start())
+                });
+                reaching.map(|value| (*value, false)).collect()
             }
             Expr::Await(inner) => vec![(&inner.value, false)],
             Expr::Named(named) => vec![(&named.value, false)],
@@ -400,15 +538,7 @@ impl<'a> Paths<'a> {
                     "resolve" | "absolute" | "expanduser" | "strip" | "lstrip" | "rstrip"
                     | "lower" | "upper" | "encode" | "decode" | "as_posix" | "with_suffix"
                     | "removeprefix" => join(Some(&method.value), &[]),
-                    // `name.replace("/", "_")` and `name.replace("..", "")` sanitize, but
-                    // `name.replace(".txt", ".md")` does not.
-                    "replace"
-                        if args.first().and_then(string_literal).is_some_and(|old| {
-                            !old.chars().all(|c| matches!(c, '/' | '\\' | '.'))
-                        }) =>
-                    {
-                        join(Some(&method.value), &[])
-                    }
+                    "replace" if !removes_separators(args) => join(Some(&method.value), &[]),
                     _ => Vec::new(),
                 }
             }
@@ -422,7 +552,7 @@ impl<'a> Paths<'a> {
         let mut seen = BTreeSet::new();
         while let Some(expr) = pending.pop() {
             if seen.insert(std::ptr::from_ref(expr)) {
-                names.extend(dotted(expr));
+                names.extend(self.identity(scope, expr));
                 pending.extend(self.parts(scope, expr).into_iter().map(|(part, _)| part));
             }
         }
@@ -575,13 +705,22 @@ impl<'a> Paths<'a> {
                 let Expr::Attribute(method) = function else {
                     return Vec::new();
                 };
+                // `Path.read_text(path)`
+                let class = self.program.resolve(scope, &method.value);
+                let is_unbound = class.as_deref() == Some("pathlib.Path");
+                let receiver = match is_unbound {
+                    true => argument(0, "self"),
+                    false => Some(&*method.value),
+                };
+                let argument =
+                    |position: usize, name| argument(position + usize::from(is_unbound), name);
                 let operands = match method.attr.as_str() {
                     "write_text" | "write_bytes" | "read_text" | "read_bytes" | "unlink"
-                    | "mkdir" | "rmdir" | "touch" | "open" => vec![Some(&*method.value)],
+                    | "mkdir" | "rmdir" | "touch" | "open" => vec![receiver],
                     // `str.replace` takes two arguments.
                     "rename" | "replace" if argument(1, "").is_none() => {
                         match argument(0, "target") {
-                            Some(target) => vec![Some(&*method.value), Some(target)],
+                            Some(target) => vec![receiver, Some(target)],
                             None => Vec::new(),
                         }
                     }
@@ -604,33 +743,41 @@ impl<'a> Paths<'a> {
     }
 
     /// Names of a function that something tests, looks up or sanitizes.
-    fn guards(&self, function: &'a Function<'a>) -> BTreeSet<String> {
+    fn guards(&self, function: &'a Function<'a>) -> Guards {
         let scope = function.scope();
         let mut guards = Vec::new();
+        let mut place = |found: Vec<&'a Expr>, end: TextSize| {
+            guards.extend(found.into_iter().map(|guard| (guard, end)));
+        };
         for_each_stmt(scope.body(), &mut |stmt| match stmt {
             Stmt::If(branch) => {
                 let tests = branch.elif_else_clauses.iter().map(|clause| &clause.test);
                 for test in std::iter::once(&*branch.test).chain(tests.flatten()) {
-                    self.tested(scope, test, is_normalization(branch), &mut guards);
+                    let mut found = Vec::new();
+                    self.tested(scope, test, is_normalization(branch), &mut found);
                     if leaves(stmt) {
-                        self.looked_up(scope, test, &mut guards);
+                        self.looked_up(scope, test, &mut found);
                     }
+                    place(found, test.end());
                 }
             }
-            Stmt::While(s) => self.tested(scope, &s.test, false, &mut guards),
-            Stmt::Assert(s) => self.tested(scope, &s.test, false, &mut guards),
+            Stmt::While(StmtWhile { test, .. }) | Stmt::Assert(StmtAssert { test, .. }) => {
+                let mut found = Vec::new();
+                self.tested(scope, test, false, &mut found);
+                place(found, test.end());
+            }
             Stmt::Assign(assign) => {
-                // `name = clean(name)`
+                // `name = clean(name)`, `file.filename = clean(file.filename)`
                 for target in &assign.targets {
-                    let Expr::Name(target) = target else { continue };
+                    let Some(name) = dotted(target) else { continue };
                     let mut kept = BTreeSet::new();
                     for (part, _) in self.parts(scope, &assign.value) {
                         self.path_names(scope, part, &mut kept);
                     }
                     kept.extend(dotted(&assign.value));
-                    let name = target.id.as_str();
-                    if mentions(&*assign.value, name) && !kept.contains(name) {
-                        guards.push(&assign.targets[0]);
+                    let derived = target.is_attribute_expr() || mentions(&*assign.value, &name);
+                    if derived && !kept.contains(&name) {
+                        place(vec![target], assign.end());
                     }
                 }
             }
@@ -638,11 +785,18 @@ impl<'a> Paths<'a> {
         });
         for expr in expressions(scope.body()) {
             match expr {
-                Expr::If(cond) => self.tested(scope, &cond.test, false, &mut guards),
+                // The test comes after the first value in the text, but runs before it.
+                Expr::If(cond) => {
+                    let mut found = Vec::new();
+                    self.tested(scope, &cond.test, false, &mut found);
+                    place(found, cond.start());
+                }
                 Expr::ListComp(comp) => {
+                    let mut found = Vec::new();
                     for test in comp.generators.iter().flat_map(|clause| &clause.ifs) {
-                        self.tested(scope, test, false, &mut guards);
+                        self.tested(scope, test, false, &mut found);
                     }
+                    place(found, comp.start());
                 }
                 Expr::Call(call) => {
                     let name = match &*call.func {
@@ -651,17 +805,21 @@ impl<'a> Paths<'a> {
                         _ => continue,
                     };
                     if is_containment_test(name) || is_validator(name) {
-                        guards.extend(operands(call));
+                        place(operands(call), call.end());
                     }
                 }
                 _ => {}
             }
         }
-        let mut names = BTreeSet::new();
-        for guard in guards {
+        let mut found = Guards::new();
+        for (guard, end) in guards {
+            let mut names = BTreeSet::new();
             self.path_names(scope, guard, &mut names);
+            for name in names {
+                found.entry(name).or_default().insert(end);
+            }
         }
-        names
+        found
     }
 
     /// Operands that a condition compares or passes to a predicate.
@@ -735,60 +893,6 @@ impl<'a> Paths<'a> {
     }
 }
 
-fn finding(value: RequestValue, sinks: BTreeMap<Sink, Steps>, severity: CheckSeverity) -> Finding {
-    let (first, _) = sinks.first_key_value().unwrap();
-    let others = match sinks.len() - 1 {
-        0 => String::new(),
-        1 => " and 1 other place".to_string(),
-        n => format!(" and {n} other places"),
-    };
-    let mut finding = Finding::new(
-        CHECK,
-        "request_path_traversal",
-        severity,
-        &first.file,
-        first.line,
-        first.column,
-        &first.function,
-        vec![
-            first.function.clone(),
-            value.function.clone(),
-            value.text.clone(),
-        ],
-        format!(
-            "{}() uses a path that contains '{}' from a request ({}:{}){others}, and nothing checks that the path stays inside its directory; a value with '../' or an absolute path reaches other files",
-            first.api, value.text, value.file, value.line,
-        ),
-        None,
-    );
-    let source = EvidenceStep {
-        caller: value.function,
-        callee: value.text,
-        file: value.file,
-        line: value.line,
-        column: value.column,
-        confidence: EdgeConfidence::Plausible,
-    };
-    finding.evidence = vec![source];
-    for (sink, steps) in sinks {
-        // Two operations can share the first calls.
-        for step in steps.into_iter().rev() {
-            if !finding.evidence.contains(&step) {
-                finding.evidence.push(step);
-            }
-        }
-        finding.evidence.push(EvidenceStep {
-            caller: sink.function,
-            callee: sink.api,
-            file: sink.file,
-            line: sink.line,
-            column: sink.column,
-            confidence: EdgeConfidence::Plausible,
-        });
-    }
-    finding
-}
-
 fn step(scope: Scope, node: &impl Ranged, callee: &str) -> EvidenceStep {
     let (line, column) = scope.module.position(node);
     EvidenceStep {
@@ -846,9 +950,25 @@ fn is_containment_test(function: &str) -> bool {
     )
 }
 
+/// `name.replace("/", "_")` and `name.replace("..", "")` sanitize, but
+/// `name.replace(".txt", ".md")` and `name.replace("\\", "/")` do not.
+fn removes_separators(args: &[Expr]) -> bool {
+    let is_separator = |c| matches!(c, '/' | '\\' | '.');
+    let old = args.first().and_then(string_literal);
+    let new = args.get(1).and_then(string_literal);
+    old.is_none_or(|old| old.chars().all(is_separator))
+        && !new.is_some_and(|new| new.contains(['/', '\\']))
+}
+
 /// Whether a function of any library is named as one that rejects bad values.
 fn is_validator(function: &str) -> bool {
     let name = function.to_ascii_lowercase();
+    let negated = [
+        "unsafe", "uncheck", "insecure", "unvalid", "unverif", "unsanit",
+    ];
+    if negated.iter().any(|word| name.contains(word)) {
+        return false;
+    }
     let words = [
         "valid", "check", "ensure", "safe", "sanit", "secure", "verify", "assert",
     ];
@@ -867,6 +987,7 @@ fn says_nothing(function: &str) -> bool {
             | "endswith"
             | "len"
             | "isinstance"
+            | "type"
             | "hasattr"
             | "bool"
             | "str"
@@ -1040,11 +1161,14 @@ fn is_model(program: &Program, class: &str) -> bool {
 
 /// Whether a model field is text that no validator of the model restricts.
 fn is_free_text_field(program: &Program, class: &str, field: &str) -> bool {
-    for ancestor in program.ancestors(class) {
-        let Some(Class { def, .. }) = program.classes.get(&ancestor) else {
-            continue;
-        };
-        let has_validator = def.body.iter().any(|stmt| {
+    let ancestors = program.ancestors(class);
+    let classes = ancestors
+        .iter()
+        .filter_map(|name| program.classes.get(name));
+    let classes = Vec::from_iter(classes.map(|class| class.def));
+    // Validators also apply to fields that a subclass declares again.
+    let has_validator = classes.iter().any(|def| {
+        def.body.iter().any(|stmt| {
             matches!(stmt, Stmt::FunctionDef(method) if method.decorator_list.iter().any(|d| {
                 let Expr::Call(call) = &d.expression else { return false };
                 let name = dotted(&call.func).unwrap_or_default();
@@ -1055,10 +1179,12 @@ fn is_free_text_field(program: &Program, class: &str, field: &str) -> bool {
                             matches!(string_literal(arg), Some(name) if name == field || name == "*")
                         })
             }))
-        });
-        if has_validator {
-            return false;
-        }
+        })
+    });
+    if has_validator {
+        return false;
+    }
+    for def in classes {
         for stmt in &def.body {
             let Stmt::AnnAssign(assign) = stmt else {
                 continue;

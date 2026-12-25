@@ -88,6 +88,7 @@ fn joins_are_recognized_in_every_form() {
         "ROOT / (file.filename or 'unnamed')",
         "str(ROOT / file.filename.replace(' ', '_'))",
         "ROOT / file.filename.replace('.txt', '.md')",
+        "ROOT / file.filename.replace('\\\\', '/')",
     ] {
         assert_eq!(upload(&format!("target = {target}")), 1, "{target}");
     }
@@ -112,10 +113,97 @@ fn names_that_cannot_leave_the_directory_are_not_reported() {
 }
 
 #[test]
+fn a_check_after_the_operation_comes_too_late() {
+    let read = "
+@router.get('/files')
+async def read(name: str):
+    path = ROOT / name
+    data = path.read_bytes()
+    path.resolve().relative_to(ROOT)
+    return data
+";
+    assert_eq!(count(read), 1);
+    let looped = "
+@router.get('/files')
+async def read(name: str):
+    for attempt in range(3):
+        if attempt:
+            return open(ROOT / name).read()
+        validate(name)
+";
+    assert_eq!(count(looped), 0);
+}
+
+#[test]
+fn checks_apply_to_repeated_reads_of_a_request_value() {
+    let header = "
+from flask import Flask, request
+app = Flask(__name__)
+@app.route('/')
+def read():
+";
+    let read = "    return open('/srv/' + request.args['name']).read()\n";
+    let check = "    if request.args['name'] not in NAMES:\n        raise ValueError()\n";
+    let found = |body: &str| findings(&[("app.py", &format!("{header}{body}"))]).len();
+    assert_eq!(found(read), 1);
+    assert_eq!(found(&format!("{check}{read}")), 0);
+    assert_eq!(
+        found(&format!("{}{read}", check.replace("name", "kind"))),
+        1
+    );
+}
+
+#[test]
+fn validators_of_a_base_model_apply_to_fields_of_its_subclasses() {
+    let source = "
+class Base(BaseModel):
+    @field_validator('name', check_fields=False)
+    def check(cls, value):
+        return value
+class Payload(Base):
+    name: str
+@router.post('/files')
+def read(data: Payload):
+    return open(ROOT / data.name)
+";
+    assert_eq!(count(source), 0);
+    assert_eq!(count(&source.replace("'name'", "'other'")), 1);
+}
+
+#[test]
+fn unbound_path_methods_take_the_path_as_an_argument() {
+    let source = "
+@router.get('/files')
+def read(name: str):
+    return Path.read_text(ROOT / name)
+";
+    assert_eq!(count(source), 1);
+}
+
+#[test]
+fn helpers_that_call_each_other_twice_are_summarized_once() {
+    let mut source = "def f0(s):\n    return s.strip()\n".to_string();
+    for n in 1..40 {
+        let inner = n - 1;
+        source += &format!("def f{n}(s):\n    return f{inner}(f{inner}(s))\n");
+    }
+    source += "
+@router.get('/files')
+def read(name: str):
+    return open(ROOT / f39(name))
+";
+    let found = findings(&[("app.py", &format!("{HEADER}{source}"))]);
+    assert_eq!(found.len(), 1);
+    assert!(found[0].evidence.iter().any(|step| step.callee == "app.f0"));
+}
+
+#[test]
 fn a_test_of_the_name_or_path_is_a_check() {
     let join = "target = ROOT / file.filename\n    ";
     for check in [
         "if '..' in file.filename:\n        raise ValueError()",
+        "target = ROOT / os.path.basename(file.filename)",
+        "file.filename = os.path.basename(file.filename)\n    target = ROOT / file.filename",
         "if not target.resolve().is_relative_to(ROOT):\n        raise ValueError()",
         "target.resolve().relative_to(ROOT)",
         "if not str(target).startswith(str(ROOT)):\n        raise ValueError()",
@@ -126,6 +214,9 @@ fn a_test_of_the_name_or_path_is_a_check() {
     }
     for other in [
         "if not file.filename:\n        raise ValueError()",
+        "if type(file.filename) != str:\n        raise ValueError()",
+        "log_unchecked(file.filename)",
+        "validate_name(target)\n    target = ROOT / file.filename",
         "if file.filename is None:\n        raise ValueError()",
         "if not file.filename.endswith('.csv'):\n        raise ValueError()",
         "if target.exists():\n        raise ValueError()",
