@@ -393,6 +393,12 @@ impl<'a> Program<'a> {
                 .is_none_or(|names| names.contains_key(id))
     }
 
+    /// Whether a function or class of this name is defined twice or bound to something
+    /// else as well.
+    pub fn is_replaced(&self, name: &str) -> bool {
+        self.ambiguous.contains(name) || self.redefined.contains(name)
+    }
+
     /// Values assigned to a module-level name, with the module of each assignment.
     /// `None` if the name also has a definition.
     pub fn constant(&self, name: &str) -> Option<&[(&'a Expr, &'a Module)]> {

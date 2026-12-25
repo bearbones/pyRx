@@ -1,4 +1,5 @@
 pub mod async_conc;
+mod awaitable_truth;
 mod decorators;
 mod dotenv;
 pub mod evidence;
@@ -170,6 +171,13 @@ pub const ALL_CHECKS: &[CheckDescriptor] = &[
         default_enabled: true,
         default_severity: CheckSeverity::Error,
         description: "async def coroutines that transitively call synchronous blocking operations",
+    },
+    CheckDescriptor {
+        name: "awaitable-truth-test",
+        category: "async",
+        default_enabled: false,
+        default_severity: CheckSeverity::Error,
+        description: "Conditions that test an unawaited coroutine, which is always true",
     },
     CheckDescriptor {
         name: "stalled-read-loop",
@@ -1111,6 +1119,13 @@ pub fn run_checks(
     if cfg.enabled_checks.contains("unbounded-receive-buffer") {
         let sev = cfg.severities["unbounded-receive-buffer"];
         let (findings, unavailable) = receive_buffers::check(index, sev);
+        raw_findings.extend(findings);
+        check_failures.extend(unavailable);
+    }
+
+    if cfg.enabled_checks.contains("awaitable-truth-test") {
+        let sev = cfg.severities["awaitable-truth-test"];
+        let (findings, unavailable) = awaitable_truth::check(index, sev);
         raw_findings.extend(findings);
         check_failures.extend(unavailable);
     }
