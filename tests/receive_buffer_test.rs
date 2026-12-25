@@ -3,26 +3,30 @@ use pyrx::{
     check::{Finding, ResolvedCheckConfig, run_checks},
     workspace::SourceSelectionOptions,
 };
-use std::fs;
+use std::{fs, path::Path};
 
-fn findings(files: &[(&str, &str)]) -> Vec<Finding> {
+fn project(files: &[(&str, &str)]) -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
     for (name, source) in files {
         fs::write(root.path().join(name), source).unwrap();
     }
+    root
+}
+
+fn check(root: &Path, patch: Option<&str>) -> Vec<Finding> {
     let options = SourceSelectionOptions {
-        project_root: Some(root.path().into()),
+        project_root: Some(root.into()),
         no_cache: true,
         ..Default::default()
     };
     let index = bake_program_index(&options, vec![], 1).unwrap();
-    let config = ResolvedCheckConfig::load_and_resolve(
-        root.path(),
-        None,
-        Some("-all,unbounded-receive-buffer"),
-    )
-    .unwrap();
-    run_checks(&index, &config, None, None).findings
+    let checks = Some("-all,unbounded-receive-buffer");
+    let config = ResolvedCheckConfig::load_and_resolve(root, None, checks).unwrap();
+    run_checks(&index, &config, None, patch).findings
+}
+
+fn findings(files: &[(&str, &str)]) -> Vec<Finding> {
+    check(project(files).path(), None)
 }
 
 /// A protocol with this callback body and these other class members.
@@ -78,6 +82,26 @@ fn received_data_kept_without_a_limit_is_reported() {
             "b''",
             "if self.ready:\n    if self.feed(data):\n        self.transport.pause_reading()\nelse:\n    self.buffer += data",
         ),
+        // Only one of the branches pauses.
+        (
+            "b''",
+            "if self.ready:\n    self.buffer += data\n    self.transport.pause_reading()\nelse:\n    self.buffer += data",
+        ),
+        // An incomplete line stays in the buffer.
+        (
+            "bytearray()",
+            "self.buffer.extend(data)\nif b'\\n' not in self.buffer:\n    return\nself.feed(self.buffer)\nself.buffer.clear()",
+        ),
+        (
+            "bytearray()",
+            "self.buffer.extend(data)\ndel self.buffer[:1]",
+        ),
+        ("b''", "self.buffer += data\nprint(len(self.other))"),
+        (
+            "b''",
+            "if self.is_paused():\n    self.log()\nself.buffer += data",
+        ),
+        ("b''", "chunk: bytes = data\nself.buffer += chunk"),
         // An attribute with a similar name is not a call that closes.
         (
             "b''",
@@ -153,7 +177,28 @@ fn limited_and_consumed_buffers_are_silent() {
             "self.buffer.append(data)\nself.wake()",
             "def consume(self):\n    while self.buffer:\n        self.feed(self.buffer.popleft())",
         ),
+        (
+            "bytearray()",
+            "self.buffer += data\nself.feed()\ndel self.buffer[:]",
+            "",
+        ),
+        ("deque(maxlen=5)", "self.buffer.append(data)", ""),
+        (
+            "b''",
+            "self.buffer += data\nself.buffer = self.buffer[-4096:]",
+            "",
+        ),
+        (
+            "b''",
+            "joined = self.buffer + data\nself.buffer = joined[-LIMIT:]",
+            "",
+        ),
         // Not a buffer that this class owns.
+        (
+            "open('log', 'wb')",
+            "self.buffer.write(data)",
+            "def other(self):\n    buffer = b''",
+        ),
         ("open('log', 'wb')", "self.buffer.write(data)", ""),
         ("Parser()", "self.buffer.append(data)", ""),
         // Only the newest data is kept.
@@ -170,6 +215,8 @@ fn limited_and_consumed_buffers_are_silent() {
         handler.replace("Handler", "Handler(Protocol)")
     );
     assert!(findings(&[("app.py", &typing)]).is_empty());
+    let named = handler.replace("Handler", "HandlerProtocol");
+    assert!(findings(&[("app.py", &named)]).is_empty());
 }
 
 #[test]
@@ -182,4 +229,16 @@ fn limits_in_related_classes_of_other_modules_count() {
 
     let limited = base.replace("pass", "if len(self.buffer) > 4096: self.stop()");
     assert!(findings(&[("base.py", &limited), ("app.py", child)]).is_empty());
+}
+
+#[test]
+fn a_patch_to_a_base_class_reports_the_callback_that_depends_on_it() {
+    let base = "import asyncio\nclass Base(asyncio.Protocol):\n    def __init__(self):\n        self.buffer = b''\n\nclass Other:\n    pass\n";
+    let child = "from base import Base\nclass Peer(Base):\n    def data_received(self, data):\n        self.buffer += data\n";
+    let root = project(&[("base.py", base), ("app.py", child)]);
+    let patch =
+        |line: u32| format!("--- a/base.py\n+++ b/base.py\n@@ -{line},0 +{line},1 @@\n+changed\n");
+    let count = |patch: &str| check(root.path(), Some(patch)).len();
+    assert_eq!(count(&patch(4)), 1);
+    assert_eq!(count(&patch(7)), 0);
 }

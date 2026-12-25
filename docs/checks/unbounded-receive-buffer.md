@@ -61,7 +61,8 @@ A callback is not reported if one of these is true:
 - Another method takes items out of the attribute with `pop()` or `popleft()`.
 - The callback pauses reading, closes the connection or raises an exception in the same
   call. A pause in another branch of the callback does not count.
-- The callback always leaves the attribute empty.
+- The callback always leaves the attribute empty or cuts it to a constant length.
+- The attribute is a `deque` with a `maxlen`.
 
 These rules prefer silence: a class that measures the length for another reason is not
 reported.

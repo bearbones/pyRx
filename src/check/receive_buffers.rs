@@ -8,11 +8,11 @@ use super::{CheckSeverity, Finding};
 use crate::graph::ProgramIndex;
 use crate::model::EntityKind;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
-use ruff_python_ast::{Expr, ExprCall, Operator, Stmt, StmtClassDef, StmtFunctionDef};
+use ruff_python_ast::{Expr, Operator, Stmt, StmtClassDef, StmtFunctionDef, UnaryOp};
 use ruff_text_size::{Ranged, TextRange};
 use std::collections::{BTreeMap, BTreeSet};
 
-const CHECK: &str = "unbounded-receive-buffer";
+pub(super) const CHECK: &str = "unbounded-receive-buffer";
 const CALLBACKS: &[&str] = &["data_received", "dataReceived"];
 
 pub(super) fn check(
@@ -62,12 +62,16 @@ pub(super) fn check(
             .iter()
             .filter_map(|name| Some(classes.get(name)?.1))
             .collect();
-        if !starts_empty(&family, &buffer.name) || is_limited(&family, method, &buffer) {
+        if !starts_empty(&family, &buffer.name) || has_limit(&family, method, &buffer) {
             continue;
         }
+        let mut writes = buffer.writes.iter();
+        let Some(at) = writes.find(|at| !limits_write(method, &buffer, **at)) else {
+            continue;
+        };
         let callback = method.name.as_str();
         let name = &buffer.name;
-        let (line, column) = module.position(&buffer.at);
+        let (line, column) = module.position(at);
         findings.push(Finding::new(
             CHECK,
             "no_limit",
@@ -117,14 +121,14 @@ fn collect_classes<'a>(
 }
 
 /// Base classes and subclasses in the index.
-struct Families<'a> {
+pub(super) struct Families<'a> {
     bases: BTreeMap<&'a str, &'a [String]>,
     subclasses: BTreeMap<&'a str, Vec<&'a str>>,
     files: BTreeMap<&'a str, &'a str>,
 }
 
 impl<'a> Families<'a> {
-    fn new(index: &'a ProgramIndex) -> Self {
+    pub fn new(index: &'a ProgramIndex) -> Self {
         let mut families = Self {
             bases: BTreeMap::new(),
             subclasses: BTreeMap::new(),
@@ -146,6 +150,9 @@ impl<'a> Families<'a> {
     /// Whether a base class is a transport protocol of asyncio or Twisted.
     fn is_protocol(&self, class: &str) -> bool {
         self.ancestors(class).iter().any(|name| {
+            if name == class {
+                return false;
+            }
             let (module, last) = name.rsplit_once('.').unwrap_or(("", name));
             last.ends_with("Protocol") && !matches!(module, "typing" | "typing_extensions")
         })
@@ -159,8 +166,12 @@ impl<'a> Families<'a> {
         })
     }
 
+    pub fn contains(&self, class: &str) -> bool {
+        self.bases.contains_key(class)
+    }
+
     /// The class with its transitive bases and subclasses.
-    fn of(&self, class: &str) -> BTreeSet<String> {
+    pub fn of(&self, class: &str) -> BTreeSet<String> {
         let mut family = self.ancestors(class);
         family.extend(closure(class, |name| {
             self.subclasses.get(name).cloned().unwrap_or_default()
@@ -186,9 +197,12 @@ fn closure<'a>(start: &str, next: impl Fn(&str) -> Vec<&'a str>) -> BTreeSet<Str
 struct Buffer {
     /// `self.attribute`
     name: String,
+    /// Local variables that hold received data.
+    received: BTreeSet<String>,
     /// Local variables that hold the attribute's data together with new data.
-    aliases: BTreeSet<String>,
-    at: TextRange,
+    totals: BTreeSet<String>,
+    /// Where data is added.
+    writes: Vec<TextRange>,
 }
 
 /// The attributes that keep the data a callback receives, in name order.
@@ -202,25 +216,34 @@ fn kept_data(method: &StmtFunctionDef) -> Vec<Buffer> {
     };
     kept.visit_body(&method.body);
     let Kept {
-        mut added, joined, ..
+        received,
+        mut added,
+        joined,
     } = kept;
+    let mut totals: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (local, (name, at, stored)) in joined {
         if stored {
-            let buffer = added.entry(name).or_insert((at, BTreeSet::new()));
-            buffer.1.insert(local);
+            added.entry(name.clone()).or_default().push(at);
+            totals.entry(name).or_default().insert(local);
         }
     }
-    let buffers = added.into_iter();
-    buffers
-        .map(|(name, (at, aliases))| Buffer { name, aliases, at })
-        .collect()
+    let buffer = |(name, mut writes): (String, Vec<TextRange>)| {
+        writes.sort_by_key(|at| at.start());
+        Buffer {
+            totals: totals.remove(&name).unwrap_or_default(),
+            received: received.clone(),
+            name,
+            writes,
+        }
+    };
+    added.into_iter().map(buffer).collect()
 }
 
 #[derive(Default)]
 struct Kept {
     /// Local variables that hold received data.
     received: BTreeSet<String>,
-    added: BTreeMap<String, (TextRange, BTreeSet<String>)>,
+    added: BTreeMap<String, Vec<TextRange>>,
     /// `local = self.attribute + data`, and whether the attribute was then assigned from
     /// the local variable.
     joined: BTreeMap<String, (String, TextRange, bool)>,
@@ -233,7 +256,7 @@ impl Kept {
 
     fn add(&mut self, target: &Expr, at: TextRange) {
         if let Some(name) = own_attribute(target) {
-            self.added.entry(name).or_insert((at, BTreeSet::new()));
+            self.added.entry(name).or_default().push(at);
         }
     }
 
@@ -276,6 +299,11 @@ impl<'a> Visitor<'a> for Kept {
             Stmt::Assign(s) => {
                 for target in &s.targets {
                     self.assign(target, &s.value, s.range());
+                }
+            }
+            Stmt::AnnAssign(s) => {
+                if let Some(value) = &s.value {
+                    self.assign(&s.target, value, s.range());
                 }
             }
             _ => {}
@@ -377,6 +405,8 @@ fn is_empty_buffer(expr: &Expr) -> bool {
                 last,
                 "bytearray" | "bytes" | "BytesIO" | "StringIO" | "deque" | "list"
             ) && call.arguments.args.iter().all(is_empty_buffer)
+                // A deque with a maximum length drops its oldest items.
+                && call.arguments.find_keyword("maxlen").is_none()
         }
         _ => false,
     }
@@ -385,125 +415,162 @@ fn is_empty_buffer(expr: &Expr) -> bool {
 /// Whether the class assigns an empty buffer to the attribute. Otherwise the attribute may
 /// be a file, a transport or a parser.
 fn starts_empty(family: &[&StmtClassDef], name: &str) -> bool {
-    struct Find<'n>(&'n str, bool);
-    impl<'a> Visitor<'a> for Find<'_> {
-        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+    fn assigns(body: &[Stmt], name: &str) -> bool {
+        body.iter().any(|stmt| {
             let (targets, value) = match stmt {
+                Stmt::ClassDef(_) => return false,
+                Stmt::FunctionDef(def) => return assigns(&def.body, name),
                 Stmt::Assign(s) => (&s.targets[..], Some(&*s.value)),
                 Stmt::AnnAssign(s) => (std::slice::from_ref(&*s.target), s.value.as_deref()),
-                _ => (&[][..], None),
+                _ => return suites(stmt).iter().any(|suite| assigns(suite, name)),
             };
-            if value.is_some_and(is_empty_buffer) {
-                let is_attribute = |target: &Expr| {
-                    dotted(target).is_some_and(|target| {
-                        // In the class body the attribute is a plain name.
-                        target == self.0 || Some(&*target) == self.0.strip_prefix("self.")
-                    })
-                };
-                self.1 |= targets.iter().any(is_attribute);
-            }
-            walk_stmt(self, stmt);
-        }
+            let is_target = |target: &Expr| dotted(target).as_deref() == Some(name);
+            value.is_some_and(is_empty_buffer) && targets.iter().any(is_target)
+        })
     }
+    let attribute = name.strip_prefix("self.").unwrap_or(name);
     family.iter().any(|class| {
-        let mut find = Find(name, false);
-        find.visit_body(&class.body);
-        find.1
+        class.body.iter().any(|stmt| match stmt {
+            Stmt::FunctionDef(def) => assigns(&def.body, name),
+            // In the class body the attribute is a plain name.
+            _ => assigns(std::slice::from_ref(stmt), attribute),
+        })
     })
 }
 
-/// Whether something may limit the length of the buffer, or the buffer does not outlive the
-/// call.
-fn is_limited(family: &[&StmtClassDef], callback: &StmtFunctionDef, buffer: &Buffer) -> bool {
+/// Whether the length of the buffer is checked anywhere in the class, or a consumer takes
+/// items out of it.
+fn has_limit(family: &[&StmtClassDef], callback: &StmtFunctionDef, buffer: &Buffer) -> bool {
     let is_buffer = |name: &str| name == buffer.name;
-    let is_len = |call: &ExprCall| matches!(&*call.func, Expr::Name(f) if f.id.as_str() == "len");
-
-    // Anywhere in the class: the length is measured, or a consumer takes items from a queue.
     let measures_or_takes = |expr: &Expr| {
         let Expr::Call(call) = expr else {
             return false;
         };
         match &*call.func {
-            Expr::Name(function) if matches!(function.id.as_str(), "len" | "sum") => call
-                .arguments
-                .args
-                .iter()
-                .any(|arg| mentions(arg, is_buffer)),
+            Expr::Name(function) if matches!(function.id.as_str(), "len" | "sum") => {
+                let mut args = call.arguments.args.iter();
+                args.any(|arg| mentions(arg, is_buffer))
+            }
             Expr::Attribute(method) => {
-                matches!(
+                let takes = matches!(
                     method.attr.as_str(),
                     "tell" | "getbuffer" | "popleft" | "pop"
-                ) && dotted(&method.value).is_some_and(|name| is_buffer(&name))
+                );
+                takes && dotted(&method.value).is_some_and(|name| is_buffer(&name))
             }
             _ => false,
         }
     };
-    if family
-        .iter()
-        .any(|class| any_expr_in(&class.body, measures_or_takes))
-    {
-        return true;
-    }
-
-    // In the same call: the callback pauses reading, closes the connection for some input,
-    // or passes on the length of the data.
-    let mut together = Vec::new();
-    same_call(&callback.body, buffer.at, &mut together);
-    let reacts = |expr: &Expr| {
-        let Expr::Call(call) = expr else {
-            return false;
-        };
-        let method = call.func.as_attribute_expr();
-        let name = method.map_or(String::new(), |method| method.attr.to_ascii_lowercase());
-        let stops = [
-            "pause",
-            "close",
-            "abort",
-            "disconnect",
-            "loseconnection",
-            "stopproducing",
-        ];
-        stops.iter().any(|part| name.contains(part))
-            || call.arguments.args.iter().any(|arg| {
-                matches!(arg, Expr::Call(inner) if is_len(inner))
-                    || is_len(call) && mentions(arg, |name| buffer.aliases.contains(name))
-            })
-    };
-    if any_expr_in(together.iter().copied(), reacts) || together.iter().any(|stmt| raises(stmt)) {
-        return true;
-    }
-
     // A count of the received bytes is compared with something.
     let mut counters = Counters::default();
     counters.visit_body(&callback.body);
     let compares_counter = |expr: &Expr| {
         matches!(expr, Expr::Compare(_)) && mentions(expr, |name| counters.0.contains(name))
     };
-    if family
-        .iter()
-        .any(|class| any_expr_in(&class.body, compares_counter))
-    {
+    family.iter().any(|class| {
+        any_expr_in(&class.body, |expr| {
+            measures_or_takes(expr) || compares_counter(expr)
+        })
+    })
+}
+
+/// Whether the call that adds data at `at` also stops the peer, or does not keep the data.
+fn limits_write(callback: &StmtFunctionDef, buffer: &Buffer, at: TextRange) -> bool {
+    let mut together = Vec::new();
+    same_call(&callback.body, at, &mut together);
+
+    // The callback pauses reading, closes the connection for some input, measures the data
+    // it keeps, or passes on the length of the new data.
+    let measures = |expr: &Expr, names: &BTreeSet<String>| {
+        matches!(expr, Expr::Call(call)
+            if matches!(&*call.func, Expr::Name(f) if f.id.as_str() == "len")
+                && call.arguments.args.iter().any(|arg| mentions(arg, |name| names.contains(name))))
+    };
+    let reacts = |expr: &Expr| {
+        let Expr::Call(call) = expr else {
+            return false;
+        };
+        let method = call.func.as_attribute_expr();
+        let mut args = call.arguments.args.iter();
+        method.is_some_and(|method| stops_peer(&method.attr))
+            || measures(expr, &buffer.totals)
+            || args.any(|arg| measures(arg, &buffer.received))
+    };
+    if any_expr_in(together.iter().copied(), reacts) || together.iter().any(|stmt| raises(stmt)) {
         return true;
     }
 
-    // The call ends with an empty buffer.
-    together.iter().any(|stmt| match stmt {
+    // The call ends with an empty or short buffer, and cannot return before that.
+    let is_buffer = |target: &Expr| dotted(target).as_deref() == Some(&*buffer.name);
+    let is_everything = |index: &Expr| matches!(index, Expr::Slice(slice) if slice.lower.is_none() && slice.upper.is_none());
+    let shortens = |stmt: &Stmt| match stmt {
         Stmt::Assign(s) => {
-            is_empty_buffer(&s.value)
-                && s.targets
-                    .iter()
-                    .any(|target| own_attribute(target).is_some_and(|name| is_buffer(&name)))
+            (is_empty_buffer(&s.value) || is_fixed_slice(&s.value))
+                && s.targets.iter().any(is_buffer)
         }
         Stmt::Expr(s) => matches!(&*s.value, Expr::Call(call)
-            if dotted(&call.func).is_some_and(|name| name == format!("{}.clear", buffer.name))),
-        Stmt::Delete(s) => s.targets.iter().any(|target| mentions(target, is_buffer)),
+            if matches!(&*call.func, Expr::Attribute(method)
+                if method.attr.as_str() == "clear" && is_buffer(&method.value))),
+        Stmt::Delete(s) => s.targets.iter().any(|target| match target {
+            Expr::Subscript(part) => is_buffer(&part.value) && is_everything(&part.slice),
+            _ => is_buffer(target),
+        }),
         _ => false,
-    })
+    };
+    together
+        .iter()
+        .filter(|stmt| stmt.end() >= at.end())
+        .find(|stmt| shortens(stmt) || returns(stmt))
+        .is_some_and(|stmt| shortens(stmt))
+}
+
+/// Whether a method name says that it pauses reading or closes the connection, such as
+/// `pause_reading`, `pauseProducing` or `loseConnection`, but not `is_paused`.
+fn stops_peer(name: &str) -> bool {
+    let mut words = vec![String::new()];
+    for c in name.chars() {
+        if c == '_' || c.is_uppercase() {
+            words.push(String::new());
+        }
+        if let (true, Some(word)) = (c != '_', words.last_mut()) {
+            word.extend(c.to_lowercase());
+        }
+    }
+    let stops = ["pause", "close", "abort", "disconnect", "lose", "stop"];
+    words.iter().any(|word| stops.contains(&word.as_str()))
+}
+
+/// `data[-LIMIT:]` or `data[:LIMIT]` with a constant limit.
+fn is_fixed_slice(expr: &Expr) -> bool {
+    let is_constant = |expr: &Expr| {
+        expr.is_number_literal_expr()
+            || dotted(expr).is_some_and(|name| {
+                let last = name.rsplit('.').next().unwrap_or_default();
+                last.chars().any(char::is_uppercase) && !last.chars().any(char::is_lowercase)
+            })
+    };
+    let Expr::Subscript(part) = expr else {
+        return false;
+    };
+    let Expr::Slice(slice) = &*part.slice else {
+        return false;
+    };
+    match (slice.lower.as_deref(), slice.upper.as_deref()) {
+        (Some(Expr::UnaryOp(lower)), None) => {
+            lower.op == UnaryOp::USub && is_constant(&lower.operand)
+        }
+        (None, Some(upper)) => is_constant(upper),
+        _ => false,
+    }
 }
 
 /// Whether the statement can raise explicitly. Both frameworks then close the connection.
 fn raises(stmt: &Stmt) -> bool {
     matches!(stmt, Stmt::Raise(_)) || suites(stmt).into_iter().flatten().any(raises)
+}
+
+fn returns(stmt: &Stmt) -> bool {
+    matches!(stmt, Stmt::Return(_)) || suites(stmt).into_iter().flatten().any(returns)
 }
 
 /// Names to which a length is added.
