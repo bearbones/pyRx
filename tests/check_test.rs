@@ -24,8 +24,8 @@ fn create_temp_workspace(name: &str) -> PathBuf {
     dir
 }
 
-fn build_all_17_checks_repo() -> PathBuf {
-    let root = create_temp_workspace("check_all_17");
+fn build_all_18_checks_repo() -> PathBuf {
+    let root = create_temp_workspace("check_all_18");
     fs::write(
         root.join("pyproject.toml"),
         r#"[project]
@@ -149,7 +149,8 @@ def swallow_errors() -> int:
     // 11. blocking-in-async & 12. lock-order-inversion & 13. unowned-resource-return
     fs::write(
         pkg.join("concurrency.py"),
-        r#"import threading
+        r#"import asyncio
+import threading
 import time
 
 LOCK_ALPHA = threading.Lock()
@@ -177,6 +178,13 @@ def read_header(stream) -> bytes:
     while len(data) < 8:
         data += stream.read(8 - len(data))
     return data
+
+class LineProtocol(asyncio.Protocol):
+    def __init__(self) -> None:
+        self.buffer = b""
+
+    def data_received(self, data: bytes) -> None:
+        self.buffer += data
 
 def open_raw_log_file(path: str):
     return open(path, "w")
@@ -256,9 +264,9 @@ def test_helper() -> None:
 }
 
 #[test]
-fn test_all_17_checks_fire_accurately() {
-    assert_eq!(ALL_CHECKS.len(), 17);
-    let root = build_all_17_checks_repo();
+fn test_all_18_checks_fire_accurately() {
+    assert_eq!(ALL_CHECKS.len(), 18);
+    let root = build_all_18_checks_repo();
     let sel = SourceSelectionOptions {
         project_root: Some(root.clone()),
         ..Default::default()
@@ -423,7 +431,7 @@ def unsuppressed_unused() -> int:
 
 #[test]
 fn test_exception_contract_divergence_includes_base_contract_location() {
-    let root = build_all_17_checks_repo();
+    let root = build_all_18_checks_repo();
     let sel = SourceSelectionOptions {
         project_root: Some(root.clone()),
         ..Default::default()
@@ -817,7 +825,7 @@ fail = false
 }
 
 #[test]
-fn test_all_17_check_docs_exist() {
+fn test_all_18_check_docs_exist() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let docs_dir = manifest_dir.join("docs").join("checks");
     assert!(

@@ -7,6 +7,7 @@ mod impact;
 pub mod imports;
 pub mod reachability;
 mod read_loops;
+mod receive_buffers;
 mod source;
 pub mod sprawl;
 mod syntax;
@@ -174,6 +175,13 @@ pub const ALL_CHECKS: &[CheckDescriptor] = &[
         default_enabled: false,
         default_severity: CheckSeverity::Warning,
         description: "while loops over a stream that never end once the stream has no more data",
+    },
+    CheckDescriptor {
+        name: "unbounded-receive-buffer",
+        category: "async",
+        default_enabled: false,
+        default_severity: CheckSeverity::Warning,
+        description: "Network protocol callbacks that keep received data without a limit",
     },
     CheckDescriptor {
         name: "lock-order-inversion",
@@ -1087,6 +1095,12 @@ pub fn run_checks(
     if cfg.enabled_checks.contains("stalled-read-loop") {
         let sev = cfg.severities["stalled-read-loop"];
         let (findings, unavailable) = read_loops::check(index, sev);
+        raw_findings.extend(findings);
+        check_failures.extend(unavailable);
+    }
+    if cfg.enabled_checks.contains("unbounded-receive-buffer") {
+        let sev = cfg.severities["unbounded-receive-buffer"];
+        let (findings, unavailable) = receive_buffers::check(index, sev);
         raw_findings.extend(findings);
         check_failures.extend(unavailable);
     }
