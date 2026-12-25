@@ -80,6 +80,8 @@ fn every_form_of_the_lookup_is_recognized() {
         "self.queryset.get(pk=pk)",
         "Invoice.objects.filter(pk=pk).first()",
         "Invoice.objects.get(id=request.data['invoice'])",
+        "Invoice.objects.get(id=request.GET.get('invoice'))",
+        "Invoice.objects.get(pk=self.kwargs[self.lookup_field])",
     ] {
         assert_eq!(with_lookup(lookup), 1, "{lookup}");
     }
@@ -93,11 +95,14 @@ fn lookups_that_stay_restricted_are_not_reported() {
         "get_object_or_404(self.get_queryset(), pk=pk)",
         // The lookup itself names the owner.
         "Invoice.objects.get(pk=pk, owner=request.user)",
+        "Invoice.objects.filter(pk=pk).get(owner=request.user)",
+        "get_object_or_404(Invoice.objects.filter(owner=request.user), pk=pk)",
         // Another model, which the queryset says nothing about.
         "Country.objects.get(pk=pk)",
         // Not chosen by the client.
         "Invoice.objects.get(pk=DEFAULT)",
         "Invoice.objects.get(pk=request.user.invoice_id)",
+        "None\n        pk = request.user.invoice_id\n        invoice = Invoice.objects.get(pk=pk)",
     ] {
         assert_eq!(with_lookup(lookup), 0, "{lookup}");
     }
@@ -138,6 +143,70 @@ fn a_queryset_that_does_not_depend_on_the_request_restricts_nobody() {
         let view = VIEW.replace(start, &format!("{start}{fewer}"));
         assert_eq!(count(&view), 1, "{only_some}");
     }
+}
+
+#[test]
+fn reads_that_do_not_select_objects_restrict_nobody() {
+    let start = "    def get_queryset(self):\n";
+    let log = "        log(self.request.user)\n        return self.queryset\n";
+    assert_eq!(count(&VIEW.replace(start, &format!("{start}{log}"))), 1);
+    let only = VIEW.replace(
+        "        return Invoice.objects.filter(owner=self.request.user)\n",
+        log,
+    );
+    assert_eq!(count(&only), 0);
+    // The attribute is not used, so nothing restricts its model.
+    let other = VIEW
+        .replace("queryset = Invoice.objects", "queryset = Country.objects")
+        .replace(LOOKUP, "Country.objects.get(pk=pk)");
+    assert_eq!(count(&other), 0);
+}
+
+#[test]
+fn each_lookup_of_a_handler_is_reported() {
+    let lookups =
+        format!("{LOOKUP}\n        other = Invoice.objects.get(pk=request.data['other'])");
+    assert_eq!(with_lookup(&lookups), 2);
+}
+
+#[test]
+fn handlers_are_recognized_by_their_decorator() {
+    let import = "import action";
+    let alias = VIEW
+        .replace(import, "import action as endpoint")
+        .replace("@action", "@endpoint");
+    assert_eq!(count(&alias), 1);
+    let other = VIEW.replace(
+        "from rest_framework.decorators import action",
+        "from transactions import action",
+    );
+    assert_eq!(count(&other), 0);
+}
+
+#[test]
+fn a_handler_from_a_mixin_is_checked_with_the_view_that_uses_it() {
+    let mixin = "
+from models import Invoice
+
+class Retrieve:
+    def retrieve(self, request, pk=None):
+        return Invoice.objects.get(pk=pk)
+";
+    let view = VIEW
+        .replace(
+            "(viewsets.ModelViewSet)",
+            "(Retrieve, viewsets.ModelViewSet)",
+        )
+        .replace("from models", "from mixin import Retrieve\nfrom models")
+        .replace(LOOKUP, "self.get_object()");
+    let files = [
+        ("models.py", MODELS),
+        ("mixin.py", mixin),
+        ("views.py", &view),
+    ];
+    let found = findings(&files);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].file, "mixin.py");
 }
 
 #[test]

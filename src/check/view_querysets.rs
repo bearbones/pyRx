@@ -6,7 +6,7 @@
 use super::evidence::EvidenceStep;
 use super::source::{Sources, dotted};
 use super::syntax::{
-    Function, Program, Scope, argument, calls, expressions, for_each_stmt, keyword, string_literal,
+    Function, Program, Scope, argument, calls, expressions, for_each_stmt, keyword, last_overwrite,
     subexpressions,
 };
 use super::{CheckSeverity, Finding};
@@ -23,7 +23,8 @@ pub(super) fn check(
 ) -> (Vec<Finding>, BTreeMap<String, String>) {
     let sources = Sources::load(index, |_| true);
     let program = Program::new(index, &sources);
-    let mut findings = Vec::new();
+    // Views that inherit one handler share its findings.
+    let mut findings = BTreeMap::new();
     for class in program.classes.keys() {
         let ancestors = program.ancestors(class);
         if !ancestors.iter().any(|base| is_generic_view(base)) {
@@ -32,18 +33,30 @@ pub(super) fn check(
         let Some(restriction) = Restriction::of(&program, &ancestors) else {
             continue;
         };
-        let prefix = format!("{class}.");
-        for function in program.functions.range(prefix.clone()..) {
-            let (name, function) = function;
-            if !name.starts_with(&prefix) {
-                break;
-            }
-            if function.class.as_ref() == Some(class) {
-                findings.extend(bypass(&program, function, &restriction, severity));
+        for handler in methods(&program, &ancestors) {
+            for finding in bypasses(&program, handler, &restriction, severity) {
+                let position = (finding.file.clone(), finding.line, finding.column);
+                findings.entry(position).or_insert(finding);
             }
         }
     }
-    (findings, sources.unavailable)
+    (findings.into_values().collect(), sources.unavailable)
+}
+
+/// Methods of a class, inherited ones included, that no nearer class overrides.
+fn methods<'a>(program: &'a Program<'a>, ancestors: &[String]) -> Vec<&'a Function<'a>> {
+    let mut found = BTreeMap::new();
+    for class in ancestors {
+        let prefix = format!("{class}.");
+        let functions = program.functions.range(prefix.clone()..);
+        for (_, function) in functions.take_while(|(name, _)| name.starts_with(&prefix)) {
+            if function.class.as_ref() == Some(class) {
+                let name = function.def.name.as_str();
+                found.entry(name).or_insert(function);
+            }
+        }
+    }
+    found.into_values().collect()
 }
 
 /// Views that offer `get_object()` and `get_queryset()`.
@@ -60,6 +73,8 @@ struct Restriction<'a> {
     function: &'a Function<'a>,
     /// Models that the queryset may contain.
     models: BTreeSet<String>,
+    /// Model of the class attribute `queryset`.
+    attribute: Option<String>,
 }
 
 impl<'a> Restriction<'a> {
@@ -78,23 +93,32 @@ impl<'a> Restriction<'a> {
         for value in program.returned(function).into_iter().flatten() {
             models.extend(model_of(program, function.scope(), value));
         }
-        // `super().get_queryset()` and `self.queryset` start from the class attribute.
-        for class in ancestors
+        let classes = ancestors
             .iter()
-            .filter_map(|name| program.classes.get(name))
-        {
+            .filter_map(|name| program.classes.get(name));
+        let attribute = classes.flat_map(|class| {
             let at = Scope {
                 module: class.module,
                 function: None,
             };
             let assigned = super::syntax::assignments(&class.def.body);
             let queryset = assigned.into_iter().rfind(|(name, _)| *name == "queryset");
-            if let Some((_, value)) = queryset {
-                models.extend(model_of(program, at, value));
-                break;
-            }
+            queryset.map(|(_, value)| model_of(program, at, value))
+        });
+        let attribute = attribute.into_iter().next().flatten();
+        let uses_attribute = expressions(function.scope().body()).iter().any(|expr| {
+            // `super().get_queryset()` returns the attribute.
+            dotted(expr).as_deref() == Some("self.queryset")
+                || matches!(expr, Expr::Name(name) if name.id.as_str() == "super")
+        });
+        if uses_attribute {
+            models.extend(attribute.clone());
         }
-        (!models.is_empty()).then_some(Self { function, models })
+        (!models.is_empty()).then_some(Self {
+            function,
+            models,
+            attribute,
+        })
     }
 }
 
@@ -117,17 +141,20 @@ fn selects_by_client<'a>(program: &'a Program<'a>, function: &'a Function<'a>) -
             _ => {}
         }
     }
-    let mut returned = program.returned(function).into_iter().flatten();
-    reads > options && !(depends_on_kind && returned.any(selects_all))
+    let returned = program.returned(function).into_iter().flatten();
+    let is_open = Vec::from_iter(returned.map(selects_all));
+    let is_restricted = is_open.contains(&false);
+    reads > options && is_restricted && !(depends_on_kind && is_open.contains(&true))
 }
 
-/// `Model.objects.all().select_related(...)`
+/// `Model.objects.all().select_related(...)` or `self.queryset`.
 fn selects_all(queryset: &Expr) -> bool {
     let mut current = queryset;
     loop {
         match current {
             Expr::Call(call) => current = &call.func,
             Expr::Attribute(attr) if is_manager(&attr.attr) => return true,
+            Expr::Attribute(attr) if attr.attr.as_str() == "queryset" => return true,
             Expr::Attribute(attr)
                 if matches!(
                     attr.attr.as_str(),
@@ -167,58 +194,104 @@ fn is_manager(attribute: &str) -> bool {
     attribute == "objects" || attribute.ends_with("_objects")
 }
 
-fn bypass<'a>(
+fn bypasses<'a>(
     program: &'a Program<'a>,
     function: &'a Function<'a>,
     restriction: &Restriction<'a>,
     severity: CheckSeverity,
-) -> Option<Finding> {
+) -> Vec<Finding> {
     let name = function.def.name.as_str();
-    if !is_handler(function) || is_restricted(program, function) {
-        return None;
+    if !is_handler(program, function) || is_restricted(program, function) {
+        return Vec::new();
     }
     let scope = function.scope();
-    let (call, model) = calls(scope).into_iter().find_map(|call| {
-        let model = looked_up(program, scope, call, restriction)?;
-        Some((call, model))
-    })?;
-    let model = model.rsplit('.').next().unwrap_or_default().to_string();
-    let (line, column) = scope.module.position(call);
-    let class = function.class.clone().unwrap_or_default();
-    let queryset = restriction.function;
-    let (queryset_line, queryset_column) = queryset.module.position(&queryset.def.name);
-    let mut finding = Finding::new(
-        CHECK,
-        "drf_queryset_bypass",
-        severity,
-        &scope.module.file,
-        line,
-        column,
-        &function.qname,
-        vec![function.qname.clone(), model.clone()],
-        format!(
-            "{name}() looks up {model} by an identifier from the request, outside the objects that get_queryset() ({}:{queryset_line}) allows for this request; use self.get_object()",
-            queryset.module.file,
-        ),
-        None,
-    );
-    finding.evidence = vec![EvidenceStep {
-        caller: class,
-        callee: queryset.qname.clone(),
-        file: queryset.module.file.clone(),
-        line: queryset_line,
-        column: queryset_column,
-        confidence: EdgeConfidence::Plausible,
-    }];
-    Some(finding)
+    let calls = calls(scope);
+    let refined = refined(&calls);
+    let mut findings = Vec::new();
+    for call in calls {
+        if refined.contains(&std::ptr::from_ref(call)) {
+            continue;
+        }
+        let Some(model) = looked_up(program, scope, call, restriction) else {
+            continue;
+        };
+        let model = model.rsplit('.').next().unwrap_or_default();
+        let (line, column) = scope.module.position(call);
+        let queryset = restriction.function;
+        let (queryset_line, queryset_column) = queryset.module.position(&queryset.def.name);
+        let advice = match name {
+            "get_object" => "look it up in self.get_queryset() and check the object permissions",
+            _ => "use self.get_object()",
+        };
+        let mut finding = Finding::new(
+            CHECK,
+            "drf_queryset_bypass",
+            severity,
+            &scope.module.file,
+            line,
+            column,
+            &function.qname,
+            vec![
+                function.qname.clone(),
+                queryset.qname.clone(),
+                model.to_string(),
+            ],
+            format!(
+                "{name}() looks up {model} by an identifier from the request, outside the objects that get_queryset() ({}:{queryset_line}) allows for this request; {advice}",
+                queryset.module.file,
+            ),
+            None,
+        );
+        finding.evidence = vec![EvidenceStep {
+            caller: function.class.clone().unwrap_or_default(),
+            callee: queryset.qname.clone(),
+            file: queryset.module.file.clone(),
+            line: queryset_line,
+            column: queryset_column,
+            confidence: EdgeConfidence::Plausible,
+        }];
+        findings.push(finding);
+    }
+    findings
+}
+
+/// Calls whose result another condition narrows: the first call of
+/// `Model.objects.filter(pk=pk).get(owner=user)`.
+fn refined(calls: &[&ExprCall]) -> BTreeSet<*const ExprCall> {
+    let mut found = BTreeSet::new();
+    for call in calls {
+        let Expr::Attribute(method) = &*call.func else {
+            continue;
+        };
+        let has_condition = matches!(method.attr.as_str(), "get" | "filter" | "exclude")
+            && !(call.arguments.args.is_empty() && call.arguments.keywords.is_empty());
+        if !has_condition {
+            continue;
+        }
+        let mut receiver = &*method.value;
+        loop {
+            match receiver {
+                Expr::Call(inner) => {
+                    found.insert(std::ptr::from_ref(inner));
+                    receiver = &inner.func;
+                }
+                Expr::Attribute(attr) => receiver = &attr.value,
+                _ => break,
+            }
+        }
+    }
+    found
 }
 
 /// A method that serves requests for one object, or `get_object` itself.
-fn is_handler(function: &Function) -> bool {
+fn is_handler<'a>(program: &'a Program<'a>, function: &'a Function<'a>) -> bool {
     let name = function.def.name.as_str();
     let is_action = function.def.decorator_list.iter().any(|decorator| {
-        matches!(&decorator.expression, Expr::Call(call)
-            if dotted(&call.func).is_some_and(|name| name.ends_with("action")))
+        let Expr::Call(call) = &decorator.expression else {
+            return false;
+        };
+        let name = program.resolve(function.enclosing(program), &call.func);
+        name.as_deref() == Some("rest_framework.decorators.action")
     });
     is_action
         || matches!(
@@ -277,7 +350,8 @@ fn is_restricted(program: &Program, function: &Function) -> bool {
 }
 
 fn is_permission_name(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
+    // The function itself, not the model or module that it belongs to.
+    let name = name.rsplit('.').next().unwrap_or(name).to_ascii_lowercase();
     ["perm", "access", "authorize", "allow", "can_"]
         .iter()
         .any(|word| name.contains(word))
@@ -296,8 +370,13 @@ fn looked_up<'a>(
             "django.shortcuts.get_object_or_404" | "rest_framework.generics.get_object_or_404",
         ) => {
             let source = call.arguments.args.first()?;
-            let model = model_of(program, scope, source);
-            (model.or_else(|| program.resolve(scope, source)), 1)
+            // `Model`, or a queryset of all its objects.
+            let model = if selects_all(source) {
+                model_of(program, scope, source)
+            } else {
+                program.resolve(scope, source)
+            };
+            (model, 1)
         }
         _ => {
             let Expr::Attribute(method) = &*call.func else {
@@ -311,7 +390,7 @@ fn looked_up<'a>(
                     (program.resolve(scope, &attr.value), 0)
                 }
                 value if dotted(value).as_deref() == Some("self.queryset") => {
-                    (restriction.models.first().cloned(), 0)
+                    (restriction.attribute.clone(), 0)
                 }
                 _ => return None,
             }
@@ -343,14 +422,15 @@ fn is_request_value<'a>(program: &'a Program<'a>, scope: Scope<'a>, expr: &'a Ex
                     let mut names = params.iter_non_variadic_params();
                     names.any(|param| param.name().as_str() == id)
                 });
-                if is_param && !matches!(id, "self" | "request") {
+                let replaced = scope.function.and_then(|at| last_overwrite(at, name));
+                if is_param && replaced.is_none() && !matches!(id, "self" | "request") {
                     return true;
                 }
                 let values = program.local_values(scope, id);
                 pending.extend(values.into_iter().flat_map(|(values, _)| values));
             }
             Expr::Subscript(item) => {
-                if is_request_mapping(&item.value) && string_literal(&item.slice).is_some() {
+                if is_request_mapping(&item.value) {
                     return true;
                 }
             }
@@ -379,6 +459,8 @@ fn is_request_mapping(expr: &Expr) -> bool {
                 | "self.request.data"
                 | "request.query_params"
                 | "self.request.query_params"
+                | "request.GET"
+                | "self.request.GET"
         )
     )
 }
