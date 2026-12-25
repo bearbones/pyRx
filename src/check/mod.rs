@@ -17,6 +17,7 @@ mod source;
 pub mod sprawl;
 mod ssrf;
 mod syntax;
+mod zmq_pickle;
 
 use crate::diff::parse_unified_diff;
 use crate::graph::ProgramIndex;
@@ -151,6 +152,13 @@ pub const ALL_CHECKS: &[CheckDescriptor] = &[
         default_enabled: true,
         default_severity: CheckSeverity::Warning,
         description: "Production symbols whose only callers in the entire repository are under tests/",
+    },
+    CheckDescriptor {
+        name: "zmq-pickle-receive",
+        category: "reachability",
+        default_enabled: false,
+        default_severity: CheckSeverity::Error,
+        description: "recv_pyobj() on a ZeroMQ socket that other hosts can reach",
     },
     // Category C: Interprocedural Exception & Error-Boundary Checks
     CheckDescriptor {
@@ -1096,6 +1104,12 @@ pub fn run_checks(
                 &cfg.entry_points,
             ),
         );
+    }
+    if cfg.enabled_checks.contains("zmq-pickle-receive") {
+        let sev = cfg.severities["zmq-pickle-receive"];
+        let (findings, unavailable) = zmq_pickle::check(index, sev);
+        raw_findings.extend(findings);
+        check_failures.extend(unavailable);
     }
 
     // Category C: Interprocedural Exception & Error-Boundary

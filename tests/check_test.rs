@@ -76,6 +76,18 @@ def build_query(pairs: dict) -> str:
     .unwrap();
 
     fs::write(
+        pkg.join("zmq_pickle.py"),
+        r#"import zmq
+
+def receive(host: str):
+    socket = zmq.Context.instance().socket(zmq.PULL)
+    socket.connect(f"tcp://{host}:5555")
+    return socket.recv_pyobj()
+"#,
+    )
+    .unwrap();
+
+    fs::write(
         pkg.join("sprawl_b.py"),
         r#"import os
 from typing import TypedDict
