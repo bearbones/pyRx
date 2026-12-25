@@ -80,6 +80,7 @@ fn every_form_of_the_lookup_is_recognized() {
         "self.queryset.get(pk=pk)",
         "get_object_or_404(self.queryset, pk=pk)",
         "Invoice.objects.get(pk=pk).metadata.get('name')",
+        "Invoice.objects.get(pk=pk or request.data['pk'])",
         "None\n        data = request.data\n        invoice = Invoice.objects.get(pk=data['id'])",
         // The first use of the queryset has no other condition.
         "Invoice.objects.filter(pk=pk)\n        first = invoice.first()\n        invoice.filter(owner=request.user).exists()",
@@ -110,6 +111,9 @@ fn lookups_that_stay_restricted_are_not_reported() {
         // Not chosen by the client.
         "Invoice.objects.get(pk=DEFAULT)",
         "Invoice.objects.get(pk=request.user.invoice_id)",
+        "Invoice.objects.get(pk=pk) if request.user.is_staff else None",
+        // Every use of the queryset has another condition.
+        "None\n        found = Invoice.objects.filter(pk=pk)\n        invoice = found.get(owner=request.user)\n        found.filter(owner=request.user).exists()",
         "None\n        kwargs = {'pk': request.user.invoice_id}\n        invoice = Invoice.objects.get(pk=kwargs['pk'])",
         "None\n        pk = request.user.invoice_id\n        invoice = Invoice.objects.get(pk=pk)",
         "None\n        i = request.data['i']\n        i = request.user.invoice_id\n        invoice = Invoice.objects.get(pk=i)",
@@ -266,6 +270,57 @@ class InvoiceViewSet(Own):";
 }
 
 #[test]
+fn methods_reached_through_super_are_part_of_the_finding() {
+    let view = VIEW
+        .replace(
+            "class InvoiceViewSet(viewsets.ModelViewSet):",
+            "class Tenant(viewsets.ModelViewSet):
+    def get_queryset(self):
+        return Invoice.objects.filter(owner=self.request.user)
+
+class InvoiceViewSet(Tenant):",
+        )
+        .replace(
+            "        return Invoice.objects.filter(owner=self.request.user)
+
+    @action",
+            "        return super().get_queryset()
+
+    @action",
+        );
+    let found = findings(&[("models.py", MODELS), ("views.py", &view)]);
+    assert_eq!(found.len(), 1);
+    let tenant = "views.Tenant.get_queryset".to_string();
+    assert!(
+        found[0].entities.contains(&tenant),
+        "{:?}",
+        found[0].entities
+    );
+    let callees = Vec::from_iter(found[0].evidence.iter().map(|step| step.callee.as_str()));
+    assert_eq!(callees, ["views.InvoiceViewSet.get_queryset", &tenant]);
+}
+
+#[test]
+fn a_condition_of_the_class_queryset_is_not_repeated() {
+    let own = "return super().get_queryset().filter(pk=self.kwargs['pk'])";
+    let view = VIEW.replace(
+        "return Invoice.objects.filter(owner=self.request.user)",
+        own,
+    );
+    assert_eq!(count(&view), 0);
+    let deleted = view.replace(
+        "queryset = Invoice.objects.all()",
+        "queryset = Invoice.objects.filter(deleted=False)",
+    );
+    assert_eq!(count(&deleted), 1);
+    let alias = view.replace(
+        LOOKUP,
+        "None\n        key = self.kwargs['pk']\n        invoice = Invoice.objects.get(pk=key)",
+    );
+    assert_eq!(count(&alias), 0);
+}
+
+#[test]
 fn an_empty_class_queryset_gives_no_object() {
     let view = VIEW
         .replace(
@@ -292,6 +347,16 @@ class Combined(InvoiceViewSet, Retrieve):
     assert_eq!(count(&code), 0);
     let first = code.replace("(InvoiceViewSet, Retrieve)", "(Retrieve, InvoiceViewSet)");
     assert_eq!(count(&first), 1);
+    for (base, expected) in [
+        ("generics.RetrieveAPIView", 0),
+        ("mixins.RetrieveModelMixin, viewsets.GenericViewSet", 0),
+        ("generics.DestroyAPIView", 1),
+    ] {
+        let code = code
+            .replace("import viewsets", "import generics, mixins, viewsets")
+            .replace("viewsets.ModelViewSet", base);
+        assert_eq!(count(&code), expected, "{base}");
+    }
 }
 
 #[test]
@@ -370,6 +435,32 @@ fn reads_that_do_not_select_objects_restrict_nobody() {
 ";
     let returned = "        return Invoice.objects.filter(owner=self.request.user)\n";
     assert_eq!(count(&VIEW.replace(returned, options)), 0);
+    // Reads that the returned queryset does not use, and other names for the request.
+    for (lines, expected) in [
+        (
+            "req = self.request\n        return Invoice.objects.filter(year=req.query_params['y'])",
+            0,
+        ),
+        (
+            "user = self.request.user\n        return Invoice.objects.filter(deleted=False)",
+            0,
+        ),
+        (
+            "req = self.request\n        return Invoice.objects.filter(owner=req.user)",
+            1,
+        ),
+        (
+            "user = self.request.user\n        found = Invoice.objects.all()\n        found = found.filter(owner=user)\n        return found",
+            1,
+        ),
+        (
+            "return Invoice.objects.filter(owner=owner_of(self.request))",
+            1,
+        ),
+    ] {
+        let view = VIEW.replace(returned, &format!("        {lines}\n"));
+        assert_eq!(count(&view), expected, "{lines}");
+    }
     let only = VIEW.replace(
         "        return Invoice.objects.filter(owner=self.request.user)\n",
         log,

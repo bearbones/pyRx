@@ -8,7 +8,7 @@
 
 Reports a Django REST framework view that restricts its queryset by the request, and a handler of the same view that fetches the same model by an identifier alone. `get_object()` looks the object up in the restricted queryset and runs the object permissions. A direct lookup does neither, so a client that sends the identifier of another user's object gets it.
 
-The view must inherit from a class of `rest_framework.generics` or from a generic viewset, also through classes of the project. Its `get_queryset` must read `self.kwargs` or `self.request`, other than for query parameters. Handlers are the HTTP methods, `retrieve`, `update`, `partial_update`, `destroy`, methods decorated with `action`, and an overridden `get_object`.
+The view must inherit from a class of `rest_framework.generics` or from a generic viewset, also through classes of the project. The objects that its `get_queryset` returns must depend on `self.kwargs` or `self.request`, other than on query parameters. Handlers are the HTTP methods, `retrieve`, `update`, `partial_update`, `destroy`, methods decorated with `action`, and an overridden `get_object`.
 
 Reported lookups:
 
@@ -44,6 +44,7 @@ class InvoiceViewSet(viewsets.ModelViewSet):
 - Lookups with a second condition, such as `get(pk=pk, owner=request.user)`.
 - Lookups of another model than the one in the queryset, and lookups made in a helper function.
 - Querysets that contain all objects for some values of `self.request.method` or `self.action`.
+- Querysets whose only restriction is an empty result, such as `none()` for anonymous users.
 - Restrictions that come from a mixin or a filter backend outside the project.
 
 A project that checks the object in a middleware or signal is still reported.
