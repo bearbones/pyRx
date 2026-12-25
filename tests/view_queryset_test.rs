@@ -78,6 +78,9 @@ fn every_form_of_the_lookup_is_recognized() {
         "get_object_or_404(Invoice, pk=pk)",
         "get_object_or_404(Invoice.objects.all(), id=self.kwargs['pk'])",
         "self.queryset.get(pk=pk)",
+        "get_object_or_404(self.queryset, pk=pk)",
+        "Invoice.objects.get(pk=pk).metadata.get('name')",
+        "Invoice.objects.get(pk=pk).lines.filter(paid=False)",
         "Invoice.objects.filter(pk=pk).first()",
         "Invoice.objects.get(id=request.data['invoice'])",
         "Invoice.objects.get(id=request.GET.get('invoice'))",
@@ -103,6 +106,7 @@ fn lookups_that_stay_restricted_are_not_reported() {
         "Invoice.objects.get(pk=DEFAULT)",
         "Invoice.objects.get(pk=request.user.invoice_id)",
         "None\n        pk = request.user.invoice_id\n        invoice = Invoice.objects.get(pk=pk)",
+        "None\n        i = request.data['i']\n        i = request.user.invoice_id\n        invoice = Invoice.objects.get(pk=i)",
     ] {
         assert_eq!(with_lookup(lookup), 0, "{lookup}");
     }
@@ -114,6 +118,7 @@ fn a_permission_test_in_the_handler_counts() {
     for test in [
         "        self.check_object_permissions(request, invoice)\n",
         "        if invoice.owner != request.user:\n            raise PermissionDenied()\n",
+        "        if invoice.archived:\n            return None\n        elif invoice.owner != request.user:\n            raise PermissionDenied()\n",
     ] {
         let view = VIEW.replace(lookup, &format!("{lookup}{test}"));
         assert_eq!(count(&view), 0, "{test}");
@@ -142,6 +147,62 @@ fn a_queryset_that_does_not_depend_on_the_request_restricts_nobody() {
         let fewer = all.replace("all()", "none()");
         let view = VIEW.replace(start, &format!("{start}{fewer}"));
         assert_eq!(count(&view), 1, "{only_some}");
+    }
+}
+
+#[test]
+fn a_queryset_that_is_open_to_the_handler_is_followed_to_its_source() {
+    let start = "    def get_queryset(self):\n";
+    for all in [
+        "        qs = Invoice.objects.all()\n        if self.action == 'pay':\n            return qs\n",
+        "        qs = super().get_queryset()\n        if self.action == 'pay':\n            return qs\n",
+    ] {
+        let view = VIEW.replace(start, &format!("{start}{all}"));
+        assert_eq!(count(&view), 0, "{all}");
+        let own = all.replace(
+            "()\n        if",
+            "().filter(owner=self.request.user)\n        if",
+        );
+        let view = VIEW.replace(start, &format!("{start}{own}"));
+        assert_eq!(count(&view), 1, "{own}");
+    }
+}
+
+#[test]
+fn a_lookup_that_repeats_the_condition_of_the_queryset_is_not_reported() {
+    let restricted = "filter(owner=self.request.user)";
+    let lookup = "Invoice.objects.filter(account_id=self.kwargs['account_id'])";
+    let view = VIEW
+        .replace(restricted, "filter(account_id=self.kwargs['account_id'])")
+        .replace(LOOKUP, lookup);
+    assert_eq!(count(&view), 0);
+    let two = "filter(account_id=self.kwargs['account_id'], owner=self.request.user)";
+    let view = VIEW.replace(restricted, two).replace(LOOKUP, lookup);
+    assert_eq!(count(&view), 1);
+}
+
+#[test]
+fn python_finds_the_handler_of_the_first_base_and_its_own_bases() {
+    let view = VIEW.replace(LOOKUP, "self.get_object()");
+    let mixins = "
+class Unsafe:
+    def retrieve(self, request, pk=None):
+        return Invoice.objects.get(pk=pk)
+
+class Middle(Unsafe):
+    pass
+
+class Safe:
+    def retrieve(self, request, pk=None):
+        return self.get_object()
+";
+    for (bases, expected) in [("Middle, Safe", 1), ("Safe, Middle", 0)] {
+        let view = format!("{view}{mixins}\nclass Combined({bases}, InvoiceViewSet):\n    pass\n");
+        let found = findings(&[("models.py", MODELS), ("views.py", &view)]);
+        assert_eq!(found.len(), expected, "{bases}: {found:?}");
+        // A patch that adds only the combined view must select the finding.
+        let names = |finding: &Finding| finding.entities.contains(&"views.Combined".to_string());
+        assert!(found.iter().all(names), "{found:?}");
     }
 }
 

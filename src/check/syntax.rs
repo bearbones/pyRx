@@ -219,28 +219,42 @@ impl<'a> Program<'a> {
         });
     }
 
-    /// A class and its transitive bases, project and external, nearest first. Unlike
-    /// the free function, it also names bases written as `package.module.Class`.
+    /// A class and its transitive bases, project and external, in the order in which Python
+    /// looks for their attributes. Unlike the free function, it also names bases written as
+    /// `package.module.Class`.
     pub fn ancestors(&'a self, class: &str) -> Vec<String> {
         let mut found = vec![class.to_string()];
+        let mut bases = BTreeMap::new();
         let mut next = 0;
         while next < found.len() {
-            if let Some(Class { def, module }) = self.classes.get(&found[next]) {
-                let scope = Scope {
-                    module,
-                    function: None,
-                };
-                for base in def.bases() {
-                    // `Base[Parameter]`
-                    let base = match base {
-                        Expr::Subscript(item) => &item.value,
-                        other => other,
-                    };
-                    let base = self.resolve(scope, base);
-                    found.extend(base.filter(|base| !found.contains(base)));
-                }
-            }
+            let name = found[next].clone();
+            let direct = self.bases(&name);
+            found.extend(Vec::from_iter(
+                direct.iter().filter(|base| !found.contains(base)).cloned(),
+            ));
+            bases.insert(name, direct);
             next += 1;
+        }
+        resolution_order(class, &bases).unwrap_or(found)
+    }
+
+    fn bases(&'a self, class: &str) -> Vec<String> {
+        let Some(Class { def, module }) = self.classes.get(class) else {
+            return Vec::new();
+        };
+        let scope = Scope {
+            module,
+            function: None,
+        };
+        let mut found = Vec::new();
+        for base in def.bases() {
+            // `Base[Parameter]`
+            let base = match base {
+                Expr::Subscript(item) => &item.value,
+                other => other,
+            };
+            let base = self.resolve(scope, base);
+            found.extend(base.filter(|base| !found.contains(base)));
         }
         found
     }
@@ -743,6 +757,42 @@ pub(super) fn calls_with_handlers<'a>(body: &'a [Stmt], name: &'a str) -> Callab
     };
     find.visit_body(body);
     find.found
+}
+
+/// The C3 linearization of `class`, or `None` if the bases have none.
+fn resolution_order(class: &str, bases: &BTreeMap<String, Vec<String>>) -> Option<Vec<String>> {
+    let mut orders: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    while !orders.contains_key(class) {
+        let ready = bases.iter().filter(|(name, direct)| {
+            let is_known = |base: &String| orders.contains_key(base.as_str());
+            !is_known(name) && direct.iter().all(is_known)
+        });
+        let ready = Vec::from_iter(ready);
+        if ready.is_empty() {
+            return None;
+        }
+        for (name, direct) in ready {
+            let inherited = direct.iter().map(|base| orders[base.as_str()].clone());
+            let mut pending = Vec::from_iter(inherited.chain([direct.clone()]));
+            let mut order = vec![name.clone()];
+            loop {
+                pending.retain(|list| !list.is_empty());
+                if pending.is_empty() {
+                    break;
+                }
+                let mut heads = pending.iter().map(|list| &list[0]);
+                let next = heads
+                    .find(|head| !pending.iter().any(|list| list[1..].contains(head)))?
+                    .clone();
+                for list in &mut pending {
+                    list.retain(|class| *class != next);
+                }
+                order.push(next);
+            }
+            orders.insert(name, order);
+        }
+    }
+    orders.remove(class)
 }
 
 /// A class and its transitive bases, project and external, nearest first.

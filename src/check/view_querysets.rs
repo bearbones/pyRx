@@ -12,7 +12,8 @@ use super::syntax::{
 use super::{CheckSeverity, Finding};
 use crate::graph::ProgramIndex;
 use crate::model::EdgeConfidence;
-use ruff_python_ast::{Expr, ExprCall, Stmt};
+use ruff_python_ast::{Expr, ExprCall, ExprName, Stmt};
+use ruff_text_size::Ranged;
 use std::collections::{BTreeMap, BTreeSet};
 
 const CHECK: &str = "drf-queryset-bypass";
@@ -24,7 +25,7 @@ pub(super) fn check(
     let sources = Sources::load(index, |_| true);
     let program = Program::new(index, &sources);
     // Views that inherit one handler share its findings.
-    let mut findings = BTreeMap::new();
+    let mut findings: BTreeMap<_, Finding> = BTreeMap::new();
     for class in program.classes.keys() {
         let ancestors = program.ancestors(class);
         if !ancestors.iter().any(|base| is_generic_view(base)) {
@@ -36,7 +37,9 @@ pub(super) fn check(
         for handler in methods(&program, &ancestors) {
             for finding in bypasses(&program, handler, &restriction, severity) {
                 let position = (finding.file.clone(), finding.line, finding.column);
-                findings.entry(position).or_insert(finding);
+                // Any of the views may be the one that combines the two methods.
+                let known = findings.entry(position).or_insert(finding);
+                known.entities.push(class.clone());
             }
         }
     }
@@ -75,18 +78,14 @@ struct Restriction<'a> {
     models: BTreeSet<String>,
     /// Model of the class attribute `queryset`.
     attribute: Option<String>,
+    /// The field compared with a part of the URL, if the queryset has no other condition.
+    only_condition: Option<String>,
 }
 
 impl<'a> Restriction<'a> {
     fn of(program: &'a Program<'a>, ancestors: &[String]) -> Option<Self> {
-        let nearest = |name: &str| {
-            let methods = ancestors.iter().map(|class| format!("{class}.{name}"));
-            methods
-                .filter_map(|name| program.functions.get(&name))
-                .next()
-        };
-        let function = nearest("get_queryset")?;
-        if !selects_by_client(program, function) {
+        let function = nearest(program, ancestors, "get_queryset")?;
+        if !selects_by_client(program, ancestors, function) {
             return None;
         }
         let mut models = BTreeSet::new();
@@ -118,14 +117,47 @@ impl<'a> Restriction<'a> {
             function,
             models,
             attribute,
+            only_condition: only_condition(function),
         })
     }
+}
+
+/// The field of the only condition of a queryset, if its value comes from the URL.
+fn only_condition(function: &Function) -> Option<String> {
+    let mut conditions = calls(function.scope()).into_iter().filter(|call| {
+        matches!(&*call.func, Expr::Attribute(method)
+            if matches!(method.attr.as_str(), "get" | "filter" | "exclude"))
+    });
+    let (Some(call), None) = (conditions.next(), conditions.next()) else {
+        return None;
+    };
+    let ([], [condition]) = (&*call.arguments.args, &*call.arguments.keywords) else {
+        return None;
+    };
+    let mut parts = subexpressions(&condition.value).into_iter();
+    let is_from_url = parts.any(|part| dotted(part).as_deref() == Some("self.kwargs"));
+    let field = condition.arg.as_ref().filter(|_| is_from_url)?;
+    Some(field.to_string())
+}
+
+/// The method that a lookup of `name` in these classes finds.
+fn nearest<'a>(
+    program: &'a Program<'a>,
+    classes: &[String],
+    name: &str,
+) -> Option<&'a Function<'a>> {
+    let mut methods = classes.iter().map(|class| format!("{class}.{name}"));
+    methods.find_map(|name| program.functions.get(&name))
 }
 
 /// Whether the function reads the URL or the request, other than the options that the
 /// client gives to search or page through the results. If some kinds of request get all
 /// objects, the handler may serve one of them, so the function does not count.
-fn selects_by_client<'a>(program: &'a Program<'a>, function: &'a Function<'a>) -> bool {
+fn selects_by_client<'a>(
+    program: &'a Program<'a>,
+    ancestors: &[String],
+    function: &'a Function<'a>,
+) -> bool {
     let mut reads = 0;
     let mut options = 0;
     let mut depends_on_kind = false;
@@ -142,30 +174,112 @@ fn selects_by_client<'a>(program: &'a Program<'a>, function: &'a Function<'a>) -
         }
     }
     let returned = program.returned(function).into_iter().flatten();
-    let is_open = Vec::from_iter(returned.map(selects_all));
-    let is_restricted = is_open.contains(&false);
-    reads > options && is_restricted && !(depends_on_kind && is_open.contains(&true))
+    let extents = returned.map(|value| Extent::of(program, ancestors, function.scope(), value));
+    let extents = Vec::from_iter(extents);
+    let is_restricted = extents.iter().any(|extent| extent.is_restricted);
+    let is_open = extents.iter().any(|extent| extent.is_open);
+    reads > options && is_restricted && !(depends_on_kind && is_open)
 }
 
-/// `Model.objects.all().select_related(...)` or `self.queryset`.
-fn selects_all(queryset: &Expr) -> bool {
-    let mut current = queryset;
-    loop {
-        match current {
-            Expr::Call(call) => current = &call.func,
-            Expr::Attribute(attr) if is_manager(&attr.attr) => return true,
-            Expr::Attribute(attr) if attr.attr.as_str() == "queryset" => return true,
-            Expr::Attribute(attr)
-                if matches!(
-                    attr.attr.as_str(),
-                    "all" | "select_related" | "prefetch_related" | "order_by" | "annotate"
-                ) =>
-            {
-                current = &attr.value;
+/// What a queryset may contain, depending on the path that led to it.
+#[derive(Default)]
+struct Extent {
+    /// All objects: `Model.objects.all().select_related(...)` or `self.queryset`.
+    is_open: bool,
+    /// Some of them, or something unknown.
+    is_restricted: bool,
+}
+
+impl Extent {
+    fn of<'a>(
+        program: &'a Program<'a>,
+        ancestors: &[String],
+        scope: Scope<'a>,
+        queryset: &'a Expr,
+    ) -> Self {
+        let mut found = Self::default();
+        let mut pending = vec![(queryset, scope)];
+        let mut seen = BTreeSet::new();
+        while let Some((expr, scope)) = pending.pop() {
+            if !seen.insert(std::ptr::from_ref(expr)) {
+                continue;
             }
-            _ => return false,
+            match expr {
+                Expr::Call(call) if is_super_queryset(call) => {
+                    let class = scope.function.and_then(|function| function.class.as_ref());
+                    let own = ancestors.iter().position(|name| Some(name) == class);
+                    let bases = own.map_or(&[][..], |own| &ancestors[own + 1..]);
+                    match nearest(program, bases, "get_queryset") {
+                        Some(base) => {
+                            let values = program.returned(base).into_iter().flatten();
+                            pending.extend(values.map(|value| (value, base.scope())));
+                        }
+                        // The framework returns `self.queryset`.
+                        None => found.is_open = true,
+                    }
+                }
+                Expr::Call(call) => pending.push((&call.func, scope)),
+                Expr::Attribute(attr)
+                    if is_manager(&attr.attr) || attr.attr.as_str() == "queryset" =>
+                {
+                    found.is_open = true;
+                }
+                Expr::Attribute(attr) if keeps_extent(&attr.attr) => {
+                    pending.push((&attr.value, scope));
+                }
+                Expr::Name(name) => {
+                    let values = reaching(program, scope, name);
+                    found.is_restricted |= values.is_empty();
+                    pending.extend(values.into_iter().map(|value| (value, scope)));
+                }
+                _ => found.is_restricted = true,
+            }
         }
+        found
     }
+}
+
+/// `super().get_queryset()`
+fn is_super_queryset(call: &ExprCall) -> bool {
+    let Expr::Attribute(method) = &*call.func else {
+        return false;
+    };
+    let Expr::Call(object) = &*method.value else {
+        return false;
+    };
+    method.attr.as_str() == "get_queryset"
+        && matches!(&*object.func, Expr::Name(name) if name.id.as_str() == "super")
+}
+
+/// Queryset methods that return a queryset of the same objects.
+fn keeps_extent(method: &str) -> bool {
+    matches!(
+        method,
+        "all"
+            | "select_related"
+            | "prefetch_related"
+            | "select_for_update"
+            | "order_by"
+            | "annotate"
+            | "distinct"
+            | "only"
+            | "defer"
+            | "using"
+    )
+}
+
+/// Values that `name` may have where it is read. Assignments later in a loop are left out.
+fn reaching<'a>(program: &'a Program<'a>, scope: Scope<'a>, name: &ExprName) -> Vec<&'a Expr> {
+    let Some((values, at)) = program.local_values(scope, name.id.as_str()) else {
+        return Vec::new();
+    };
+    let is_own = at.function.map(|f| &f.qname) == scope.function.map(|f| &f.qname);
+    let replaced = scope.function.and_then(|at| last_overwrite(at, name));
+    let reaches = |value: &&&Expr| {
+        value.end() <= name.start() && replaced.is_none_or(|stmt| value.start() >= stmt.start())
+    };
+    let values = values.iter().filter(|value| !is_own || reaches(value));
+    values.copied().collect()
 }
 
 /// The model at the start of `Model.objects.filter(...).order_by(...)`.
@@ -220,8 +334,8 @@ fn bypasses<'a>(
         let queryset = restriction.function;
         let (queryset_line, queryset_column) = queryset.module.position(&queryset.def.name);
         let advice = match name {
-            "get_object" => "look it up in self.get_queryset() and check the object permissions",
-            _ => "use self.get_object()",
+            "get_object" => "",
+            _ => "use self.get_object(), or ",
         };
         let mut finding = Finding::new(
             CHECK,
@@ -237,7 +351,7 @@ fn bypasses<'a>(
                 model.to_string(),
             ],
             format!(
-                "{name}() looks up {model} by an identifier from the request, outside the objects that get_queryset() ({}:{queryset_line}) allows for this request; {advice}",
+                "{name}() looks up {model} by an identifier from the request, outside the objects that get_queryset() ({}:{queryset_line}) allows for this request; {advice}look it up in self.get_queryset() and check the object permissions",
                 queryset.module.file,
             ),
             None,
@@ -268,16 +382,18 @@ fn refined(calls: &[&ExprCall]) -> BTreeSet<*const ExprCall> {
         if !has_condition {
             continue;
         }
+        // Only querysets take part: `get(pk=pk).data.get("name")` narrows nothing.
         let mut receiver = &*method.value;
-        loop {
-            match receiver {
-                Expr::Call(inner) => {
-                    found.insert(std::ptr::from_ref(inner));
-                    receiver = &inner.func;
-                }
-                Expr::Attribute(attr) => receiver = &attr.value,
-                _ => break,
+        while let Expr::Call(inner) = receiver {
+            let Expr::Attribute(method) = &*inner.func else {
+                break;
+            };
+            let name = method.attr.as_str();
+            if !matches!(name, "filter" | "exclude") && !keeps_extent(name) {
+                break;
             }
+            found.insert(std::ptr::from_ref(inner));
+            receiver = &method.value;
         }
     }
     found
@@ -328,9 +444,12 @@ fn is_restricted(program: &Program, function: &Function) -> bool {
     let mut is_restricted = false;
     for_each_stmt(scope.body(), &mut |stmt| {
         if let Stmt::If(branch) = stmt {
-            is_restricted |= subexpressions(&branch.test).into_iter().any(
-                |expr| matches!(expr, Expr::Attribute(attr) if attr.attr.as_str().contains("user")),
-            );
+            let others = branch.elif_else_clauses.iter();
+            let others = others.filter_map(|clause| clause.test.as_ref());
+            is_restricted |= std::iter::once(&*branch.test)
+                .chain(others)
+                .flat_map(subexpressions)
+                .any(|expr| matches!(expr, Expr::Attribute(attr) if attr.attr.as_str().contains("user")));
         }
     });
     is_restricted
@@ -371,10 +490,13 @@ fn looked_up<'a>(
         ) => {
             let source = call.arguments.args.first()?;
             // `Model`, or a queryset of all its objects.
-            let model = if selects_all(source) {
-                model_of(program, scope, source)
+            let model = if dotted(source).as_deref() == Some("self.queryset") {
+                restriction.attribute.clone()
             } else {
-                program.resolve(scope, source)
+                let extent = Extent::of(program, &[], scope, source);
+                let queryset = (extent.is_open && !extent.is_restricted)
+                    .then(|| model_of(program, scope, source));
+                queryset.unwrap_or_else(|| program.resolve(scope, source))
             };
             (model, 1)
         }
@@ -403,7 +525,12 @@ fn looked_up<'a>(
     let is_alone = call.arguments.args.len() == skipped;
     let field = lookup.arg.as_ref()?.as_str();
     let is_identifier = matches!(field, "pk" | "id" | "uuid" | "slug") || field.ends_with("_id");
-    (is_alone && is_identifier && is_request_value(program, scope, &lookup.value)).then_some(model)
+    let repeats_queryset = restriction.only_condition.as_deref() == Some(field);
+    (is_alone
+        && is_identifier
+        && !repeats_queryset
+        && is_request_value(program, scope, &lookup.value))
+    .then_some(model)
 }
 
 /// A URL parameter of the handler, `kwargs["pk"]` or a value in the request's data.
@@ -426,8 +553,7 @@ fn is_request_value<'a>(program: &'a Program<'a>, scope: Scope<'a>, expr: &'a Ex
                 if is_param && replaced.is_none() && !matches!(id, "self" | "request") {
                     return true;
                 }
-                let values = program.local_values(scope, id);
-                pending.extend(values.into_iter().flat_map(|(values, _)| values));
+                pending.extend(reaching(program, scope, name));
             }
             Expr::Subscript(item) => {
                 if is_request_mapping(&item.value) {
