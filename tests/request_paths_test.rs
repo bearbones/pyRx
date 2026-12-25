@@ -87,6 +87,7 @@ fn joins_are_recognized_in_every_form() {
         "'/srv/' + file.filename",
         "ROOT / (file.filename or 'unnamed')",
         "str(ROOT / file.filename.replace(' ', '_'))",
+        "ROOT / file.filename.replace('.txt', '.md')",
     ] {
         assert_eq!(upload(&format!("target = {target}")), 1, "{target}");
     }
@@ -101,6 +102,7 @@ fn names_that_cannot_leave_the_directory_are_not_reported() {
         "ROOT / f'{uuid.uuid4()}_{file.filename}'",
         "ROOT / (uuid.uuid4().hex + Path(file.filename).suffix)",
         "ROOT / file.filename.replace('/', '_')",
+        "ROOT / file.filename.replace('../', '')",
         "ROOT / file.filename.split('/')[-1]",
         "file.filename",
         "ROOT / 'fixed'",
@@ -128,6 +130,8 @@ fn a_test_of_the_name_or_path_is_a_check() {
         "if not file.filename.endswith('.csv'):\n        raise ValueError()",
         "if target.exists():\n        raise ValueError()",
         "if os.path.isfile(target):\n        raise ValueError()",
+        "if target.resolve().exists():\n        raise ValueError()",
+        "size = len(file.filename)\n    if size > 30:\n        raise ValueError()",
     ] {
         assert_eq!(upload(&format!("{join}{other}")), 1, "{other}");
     }
@@ -211,6 +215,12 @@ async def read({param}):
         ("/files", "name: Literal['a', 'b']"),
         ("/files", "name: str = Depends(checked_name)"),
         ("/files", "name: str = Query(..., pattern='^[a-z]+$')"),
+        (
+            "/files/{name:path}",
+            "name: str = Query(..., pattern='^[a-z]+$')",
+        ),
+        ("/files", "name: Annotated[str, Depends(checked_name)]"),
+        ("/files", "name: Annotated[()]"),
     ] {
         assert_eq!(route(path, param), 0, "{path} {param}");
     }
@@ -236,6 +246,8 @@ async def read(request: Request):
         count(&source.replace("request.name", "str(request.size)")),
         0
     );
+    let injected = source.replace("request: Request", "request: Request = Depends(settings)");
+    assert_eq!(count(&injected), 0);
     let validator = "    size: int = 0
     @field_validator('name')
     def check_name(cls, value):
@@ -300,4 +312,101 @@ async def read(name: str):
     return FileResponse(first(name, 3))
 ";
     assert_eq!(count(source), 1);
+}
+
+/// A handler that takes any text as `name`.
+fn handler(body: &str) -> String {
+    format!(
+        "
+@router.get('/files')
+async def handle(name: str):
+    {body}
+"
+    )
+}
+
+#[test]
+fn every_file_operation_is_covered() {
+    for body in [
+        "await asyncio.to_thread(os.remove, ROOT / name)",
+        "await asyncio.to_thread((ROOT / name).read_text)",
+        "(ROOT / 'temporary').rename(ROOT / name)",
+        "(ROOT / name).replace(ROOT / 'fixed')",
+        "shutil.move(ROOT / 'temporary', ROOT / name)",
+    ] {
+        assert_eq!(count(&handler(body)), 1, "{body}");
+    }
+    let text = "(ROOT / name).replace('a', 'b')";
+    assert_eq!(count(&handler(text)), 0);
+}
+
+#[test]
+fn a_parameter_counts_until_it_is_replaced() {
+    for (body, expected) in [
+        ("name = 'fixed'\n    open(ROOT / name)", 0),
+        ("name = name.strip()\n    open(ROOT / name)", 1),
+        ("if SAFE:\n        name = 'fixed'\n    open(ROOT / name)", 1),
+        ("open(ROOT / name)\n    name = 'fixed'", 1),
+    ] {
+        assert_eq!(count(&handler(body)), expected, "{body}");
+    }
+}
+
+#[test]
+fn helpers_that_build_or_read_the_name_are_followed() {
+    let build = "
+def build(name):
+    return ROOT / name
+";
+    for body in [
+        "name = build(name)\n    return open(name)",
+        "target = build(name)\n    if not target.exists():\n        raise ValueError()\n    open(target)",
+    ] {
+        assert_eq!(count(&format!("{build}{}", handler(body))), 1, "{body}");
+    }
+    let clean = "
+def build(name):
+    return re.sub('[^a-z]', '', name)
+";
+    let body = "name = build(name)\n    return open(ROOT / name)";
+    assert_eq!(count(&format!("{clean}{}", handler(body))), 0);
+    let flask = "
+from flask import Flask, request
+app = Flask(__name__)
+def requested():
+    return request.args.get('name')
+@app.route('/read')
+def read():
+    return open('/srv/' + requested())
+";
+    assert_eq!(findings(&[("app.py", flask)]).len(), 1);
+}
+
+#[test]
+fn evidence_lists_the_calls_between_request_and_file() {
+    let source = "
+from pathlib import Path
+from fastapi import FastAPI
+app = FastAPI()
+def build(name):
+    return Path('/srv') / name
+def load(name):
+    return build(name).read_text()
+@app.get('/one')
+def one(name: str):
+    return load(name)
+@app.get('/two')
+def two(name: str):
+    return load(name)
+";
+    let found = findings(&[("app.py", source)]);
+    let lines = found.iter().map(|finding| {
+        let steps = finding.evidence.iter().map(|step| step.line);
+        Vec::from_iter(steps)
+    });
+    // Two handlers that share the helpers are two findings.
+    assert_eq!(
+        Vec::from_iter(lines),
+        [[10, 11, 6, 8, 8], [13, 14, 6, 8, 8]]
+    );
 }
