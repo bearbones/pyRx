@@ -39,9 +39,17 @@ fn an_imported_module_must_not_disable_the_limit() {
 }
 
 #[test]
+fn pillow_may_come_from_another_module() {
+    let images = "from app import Image\nImage.MAX_IMAGE_PIXELS: int | None = None\n";
+    let app = "from PIL import Image\nimport images\n";
+    assert_eq!(reported(images, app), [2]);
+}
+
+#[test]
 fn other_limits_are_accepted() {
     for body in [
         "Image.MAX_IMAGE_PIXELS = 300_000_000",
+        "Image.MAX_IMAGE_PIXELS = None\nImage.MAX_IMAGE_PIXELS: int = 300_000_000",
         "limit = Image.MAX_IMAGE_PIXELS\nImage.MAX_IMAGE_PIXELS = None\nLOGO = Image.open('logo.png')\nImage.MAX_IMAGE_PIXELS = limit",
         "if TRUSTED:\n    Image.MAX_IMAGE_PIXELS = None",
         "if __name__ == '__main__':\n    Image.MAX_IMAGE_PIXELS = None",

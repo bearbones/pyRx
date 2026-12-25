@@ -15,7 +15,10 @@ pub(super) fn check(
     severity: CheckSeverity,
     entry_points: &[String],
 ) -> (Vec<Finding>, BTreeMap<String, String>) {
-    let sources = Sources::load(index, |text| text.contains("MAX_IMAGE_PIXELS"));
+    // Modules that import Pillow may pass its names on.
+    let sources = Sources::load(index, |text| {
+        text.contains("PIL") || text.contains("MAX_IMAGE_PIXELS")
+    });
     if sources.modules.is_empty() {
         return (Vec::new(), sources.unavailable);
     }
@@ -74,7 +77,7 @@ pub(super) fn check(
     (findings, sources.unavailable)
 }
 
-/// `object.name = value` statements that every import of the module runs. Statements
+/// `object.name = value` statements that run on import if nothing is raised. Statements
 /// under `if` may be an explicit choice of the user.
 fn assigned_attributes<'a>(body: &'a [Stmt], visit: &mut dyn FnMut(&'a Expr, &'a Expr)) {
     for stmt in body {
@@ -82,6 +85,11 @@ fn assigned_attributes<'a>(body: &'a [Stmt], visit: &mut dyn FnMut(&'a Expr, &'a
             Stmt::Assign(assign) => {
                 let targets = assign.targets.iter().filter(|t| t.is_attribute_expr());
                 targets.for_each(|target| visit(target, &assign.value));
+            }
+            Stmt::AnnAssign(assign) if assign.target.is_attribute_expr() => {
+                if let Some(value) = &assign.value {
+                    visit(&assign.target, value);
+                }
             }
             Stmt::With(with) => assigned_attributes(&with.body, visit),
             Stmt::Try(attempt) => {
