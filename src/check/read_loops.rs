@@ -336,6 +336,7 @@ struct Loop {
     assumed: BTreeMap<u64, bool>,
     /// Outcomes that follow from sizes being positive.
     expected: BTreeMap<u64, bool>,
+    entering: bool,
     /// The reads made in the current iteration.
     read: Option<String>,
     rereads: bool,
@@ -357,6 +358,7 @@ impl Loop {
             changed: changes.0.into_keys().collect(),
             assumed: BTreeMap::new(),
             expected: BTreeMap::new(),
+            entering: false,
             read: None,
             rereads: false,
         }
@@ -364,12 +366,16 @@ impl Loop {
 
     /// The read that stalls the loop, if the loop reaches a repeating state.
     fn stalls(mut self, stmt: &StmtWhile) -> Option<Stall> {
+        // The loop is running, so its condition held for the values it started with.
+        self.entering = true;
         if !self.decide(&stmt.test, true).ok()? {
             return None;
         }
+        self.entering = false;
         // Copying a value through every variable takes one iteration per variable. What
-        // still changes after that never settles.
+        // still changes after that never settles and stays unknown.
         let mut unsettled = 0;
+        let mut varying = BTreeSet::new();
         loop {
             let before = self.state.clone();
             self.read = None;
@@ -377,6 +383,9 @@ impl Loop {
             match self.body(&stmt.body).ok()? {
                 Flow::Next | Flow::Continue => {}
                 Flow::Leave | Flow::ExplicitRaise | Flow::Raises(_) => return None,
+            }
+            for name in &varying {
+                self.state.names.insert(String::clone(name), Value::Varying);
             }
             if !self.decide(&stmt.test, true).ok()? {
                 return None;
@@ -393,6 +402,7 @@ impl Loop {
                 for (name, value) in &mut self.state.names {
                     if before.names.get(name) != Some(value) {
                         *value = Value::Varying;
+                        varying.insert(name.clone());
                     }
                 }
             }
@@ -414,7 +424,15 @@ impl Loop {
 
     fn stmt(&mut self, stmt: &Stmt) -> Result<Flow, Halt> {
         match stmt {
-            Stmt::Break(_) | Stmt::Return(_) => return Ok(Flow::Leave),
+            Stmt::Break(_) => return Ok(Flow::Leave),
+            Stmt::Return(s) => {
+                if let Some(value) = &s.value {
+                    if let Err(raised @ Halt::Raises(_)) = self.eval(value) {
+                        return Err(raised);
+                    }
+                }
+                return Ok(Flow::Leave);
+            }
             Stmt::Raise(_) => return Ok(Flow::ExplicitRaise),
             Stmt::Continue(_) => return Ok(Flow::Continue),
             Stmt::Pass(_)
@@ -590,6 +608,12 @@ impl Loop {
             Expr::List(list) => self.unpack(&list.elts, value)?,
             Expr::Starred(starred) => self.assign(&starred.value, Value::Varying)?,
             Expr::Subscript(subscript) => {
+                self.eval(&subscript.value)?;
+                if !subscript.slice.is_slice_expr()
+                    && self.eval(&subscript.slice)? == Value::Varying
+                {
+                    return Err(Halt::Unknown);
+                }
                 let mut base = &*subscript.value;
                 while let Expr::Subscript(inner) = base {
                     base = &inner.value;
@@ -663,7 +687,7 @@ impl Loop {
         if let Some(assumed) = known(&self.assumed) {
             return Ok(assumed);
         }
-        if known(&self.expected).is_some_and(|likely| likely != stay) {
+        if !self.entering && known(&self.expected).is_some_and(|likely| likely != stay) {
             return Ok(!stay);
         }
         let mut used = Names::default();
@@ -846,13 +870,21 @@ impl Loop {
                 return Err(Halt::Unknown);
             }
             _ => {
-                let kind = match op {
-                    CmpOp::Eq | CmpOp::Is | CmpOp::NotEq | CmpOp::IsNot => "==",
-                    CmpOp::Lt | CmpOp::GtE => "<",
-                    _ => ">",
+                // Equivalent comparisons, such as `a < b` and `b > a`, get the same identity.
+                let is_equality = matches!(op, CmpOp::Eq | CmpOp::Is | CmpOp::NotEq | CmpOp::IsNot);
+                let reversed = match op {
+                    CmpOp::Lt | CmpOp::GtE => false,
+                    CmpOp::Gt | CmpOp::LtE => true,
+                    _ => left.id() > right.id(),
                 };
                 let negated = matches!(op, CmpOp::NotEq | CmpOp::IsNot | CmpOp::GtE | CmpOp::LtE);
-                let value = Value::derived(kind, &[left, right]);
+                let operands = if reversed {
+                    [right, left]
+                } else {
+                    [left, right]
+                };
+                let kind = if is_equality { "==" } else { "<" };
+                let value = Value::derived(kind, &operands);
                 let value = if negated { value.negated() } else { value };
                 if let Value::Fixed(id) = value {
                     // A size compared with the length of a short read is larger.
@@ -934,6 +966,10 @@ impl Loop {
                     return Err(Halt::Unknown);
                 }
                 if let Some(receiver) = &receiver {
+                    // Positions after a seek are known only relative to the end.
+                    if method == "tell" && self.state.before_end.contains_key(receiver) {
+                        return Ok(Value::Varying);
+                    }
                     if method == "seek" {
                         return self.seek(receiver, &arguments.args, &args);
                     }
@@ -1097,7 +1133,6 @@ const PURE_METHODS: &[&str] = &[
     "finditer",
     "format",
     "fullmatch",
-    "get",
     "getvalue",
     "group",
     "hex",

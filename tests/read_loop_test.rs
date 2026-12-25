@@ -61,6 +61,8 @@ fn loops_that_ignore_the_end_of_input_are_reported() {
         "while True:\n    try:\n        value = int(f.readline())\n        break\n    except ValueError:\n        print('not a number')",
         "import json\nwhile True:\n    try:\n        message = json.loads(f.readline())\n    except json.JSONDecodeError:\n        continue\n    return message",
         "while (line := f.readline()) != 'END\\n':\n    print(line)",
+        "data = b''\nwhile len(data) == 0:\n    data = f.read(1)",
+        "while True:\n    try:\n        return int(f.readline())\n    except ValueError:\n        continue",
         // A counter that nothing tests does not stop the loop.
         "count = 0\nwhile True:\n    line = f.readline()\n    count += 1\n    if line == 'END\\n':\n        break",
         "a = b = c = d = e = g = h = 'x'\nwhile True:\n    a = b; b = c; c = d; d = e; e = g; g = h\n    h = f.readline()\n    if a == 'END':\n        break",
@@ -85,6 +87,7 @@ fn loops_that_leave_at_the_end_of_input_are_silent() {
         "while True:\n    size = int(f.readline())\n    print(size)",
         "while True:\n    line = f.readline()\n    if line == b'' or line == b'\\n':\n        break",
         "tries = 0\nwhile tries < 10:\n    f.read(1)\n    tries += 1",
+        "while True:\n    line = f.readline()\n    out[int(line)] = True",
         // No progress is tested through a saved length or position.
         "data = b''\nwhile len(data) < n:\n    before = len(data)\n    data += f.read(n - before)\n    if len(data) == before:\n        break",
         "while True:\n    before = f.tell()\n    f.read(1)\n    if f.tell() == before:\n        break",
@@ -120,7 +123,10 @@ fn loops_whose_end_is_decided_elsewhere_are_silent() {
         "while True:\n    item = f.read(1)\n    if item is None:\n        break",
         // Another value may equal the empty read.
         "while True:\n    line = f.readline()\n    if line == out.sentinel:\n        break",
+        // Each iteration waits for a request.
+        "while True:\n    size = out.get()\n    if size is None:\n        break\n    print(f.read(size))",
         // The two conditions cannot both keep the loop running.
+        "data = b''\nwhile len(data) < n:\n    data += f.read(n - len(data))\n    if n > len(data):\n        raise EOFError",
         "data = b''\nwhile len(data) < n:\n    data += f.read(1)\n    if not len(data) >= n:\n        return",
     ] {
         assert_silent(body);
@@ -140,6 +146,14 @@ fn rereading_the_end_after_a_backward_seek_is_reported() {
     ));
     // Only 19 bytes remain, so the index raises.
     assert_silent(&line.replace("line[0]", "line[19]"));
+    // Reading moves the position.
+    assert_silent(
+        "while True:\n    f.seek(-1, 1)\n    before = f.tell()\n    f.read(1)\n    if f.tell() != before:\n        break",
+    );
+    // `chunk` is empty in the first iteration at the end and holds the last byte afterwards.
+    let settles_late = findings("while True:\n    chunk = f.read(1)\n    f.seek(-1, 1)");
+    assert_eq!(settles_late.len(), 1);
+    assert_eq!(settles_late[0].kind, "seek_reread");
     // Walking backwards makes progress.
     assert_silent("c = f.read(1)\nwhile c in b' \\n':\n    f.seek(-2, 1)\n    c = f.read(1)");
 }
@@ -171,6 +185,9 @@ fn a_merged_index_does_not_depend_on_the_order_of_its_inputs() {
     for name in ["a", "b"] {
         fs::create_dir(root.path().join(name)).unwrap();
         fs::write(root.path().join(name).join(format!("{name}.py")), "x = 1\n").unwrap();
+        // Both roots have a different module with this name.
+        let shared = format!("def {name}(): pass\n");
+        fs::write(root.path().join(name).join("app.py"), shared).unwrap();
         let index = format!("{name}.pyrx");
         pyrx(&[
             "megascope",
