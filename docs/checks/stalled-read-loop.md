@@ -77,6 +77,10 @@ end of input, instead of returning an empty value, can cause a false finding.
 
 The check reads the source again and verifies it against the index. A file that changed
 after indexing is reported as failed (exit code 3 unless `--allow-parse-failures` is used).
+The sources must therefore be present under the project root of the index. This is not the
+case for the other roots of an index merged from several roots, or in a sandboxed Buck2
+action, which receives only the index. Disable the check there with
+`--checks all,-stalled-read-loop`.
 
 ## Configuration & Suppression
 

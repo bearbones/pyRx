@@ -4,6 +4,7 @@ All notable changes to `pyRx` (`pyrx`) will be documented in this file.
 
 ## Unreleased
 
+- Make `megascope merge` without `--project-root` choose the same root in any input order.
 - Add the opt-in check `stalled-read-loop`: `while` loops that never end once their stream has no more data.
 - Accept `match` as an identifier after a semicolon (`x = 1; match = 2`) instead of failing the module.
 - Remove automatic function consolidation; report semantic similarity as informational notes. The default failure threshold is now `warning`.

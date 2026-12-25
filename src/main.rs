@@ -377,6 +377,14 @@ fn run_megascope_merge(args: &[String]) -> ExitCode {
         return ExitCode::UsageError;
     }
 
+    // Without an explicit root, take one that does not depend on the order of the inputs.
+    let project_root = project_root.or_else(|| {
+        let roots = inputs.iter().filter_map(|input| {
+            let (_, meta) = load_snapshot_info(input).ok()?;
+            Some(meta.project_root).filter(|root| !root.is_empty())
+        });
+        roots.min()
+    });
     let merged = match merge_snapshots(&inputs, project_root, &extra_eps) {
         Ok(m) => m,
         Err(e) => {

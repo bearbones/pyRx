@@ -27,7 +27,11 @@ fn report(source: &str, stale: bool) -> pyrx::check::CheckRunReport {
 /// Findings for a function `run(f, sock, n, out)` with this body.
 fn findings(body: &str) -> Vec<Finding> {
     let body: String = body.lines().map(|line| format!("    {line}\n")).collect();
-    report(&format!("def run(f, sock, n, out):\n{body}"), false).findings
+    report(
+        &format!("from other import IMPORTED\nEOF = b''\ndef run(f, sock, n, out):\n{body}"),
+        false,
+    )
+    .findings
 }
 
 fn assert_stalls(body: &str) {
@@ -57,6 +61,10 @@ fn loops_that_ignore_the_end_of_input_are_reported() {
         "while True:\n    try:\n        value = int(f.readline())\n        break\n    except ValueError:\n        print('not a number')",
         "import json\nwhile True:\n    try:\n        message = json.loads(f.readline())\n    except json.JSONDecodeError:\n        continue\n    return message",
         "while (line := f.readline()) != 'END\\n':\n    print(line)",
+        // A counter that nothing tests does not stop the loop.
+        "count = 0\nwhile True:\n    line = f.readline()\n    count += 1\n    if line == 'END\\n':\n        break",
+        "a = b = c = d = e = g = h = 'x'\nwhile True:\n    a = b; b = c; c = d; d = e; e = g; g = h\n    h = f.readline()\n    if a == 'END':\n        break",
+        "data = b''\nwhile len(data) < n:\n    data += f.read(n=n - len(data))",
     ] {
         assert_stalls(body);
     }
@@ -77,6 +85,19 @@ fn loops_that_leave_at_the_end_of_input_are_silent() {
         "while True:\n    size = int(f.readline())\n    print(size)",
         "while True:\n    line = f.readline()\n    if line == b'' or line == b'\\n':\n        break",
         "tries = 0\nwhile tries < 10:\n    f.read(1)\n    tries += 1",
+        // No progress is tested through a saved length or position.
+        "data = b''\nwhile len(data) < n:\n    before = len(data)\n    data += f.read(n - before)\n    if len(data) == before:\n        break",
+        "while True:\n    before = f.tell()\n    f.read(1)\n    if f.tell() == before:\n        break",
+        "while True:\n    chunk = f.read(1)\n    if chunk == EOF:\n        break",
+        "while True:\n    chunk = f.read(1)\n    if chunk == IMPORTED:\n        break",
+        // The empty value raises an exception.
+        "while True:\n    print(f'{int(f.readline())}')",
+        "while True:\n    line = f.readline()\n    record = {'value': int(line)}",
+        "while True:\n    key, *values = f.readline().split()",
+        "while True:\n    print(min(f.read(1)))",
+        "while True:\n    line = f.readline() or None\n    if line is None:\n        break",
+        // An index that moves past the end raises.
+        "i = 0\nwhile True:\n    out.write(n[i])\n    i += 1\n    f.read(1)",
     ] {
         assert_silent(body);
     }
@@ -112,11 +133,13 @@ fn rereading_the_end_after_a_backward_seek_is_reported() {
     let found = findings(line);
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].kind, "seek_reread");
-    assert_eq!((found[0].line, found[0].column), (3, 5));
+    assert_eq!((found[0].line, found[0].column), (5, 5));
 
     assert_silent(&format!(
         "{line}\n    if len(line) != 20:\n        raise ValueError"
     ));
+    // Only 19 bytes remain, so the index raises.
+    assert_silent(&line.replace("line[0]", "line[19]"));
     // Walking backwards makes progress.
     assert_silent("c = f.read(1)\nwhile c in b' \\n':\n    f.seek(-2, 1)\n    c = f.read(1)");
 }
@@ -128,4 +151,53 @@ fn a_source_changed_after_indexing_is_reported_as_unanalyzed() {
     let stale = report(source, true);
     assert!(stale.findings.is_empty());
     assert_eq!(stale.modules[0].status, "failed");
+}
+
+#[test]
+fn a_merged_index_does_not_depend_on_the_order_of_its_inputs() {
+    let root = tempfile::tempdir().unwrap();
+    let pyrx = |args: &[&str]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_pyrx"))
+            .args(args)
+            .current_dir(root.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    for name in ["a", "b"] {
+        fs::create_dir(root.path().join(name)).unwrap();
+        fs::write(root.path().join(name).join(format!("{name}.py")), "x = 1\n").unwrap();
+        let index = format!("{name}.pyrx");
+        pyrx(&[
+            "megascope",
+            "index",
+            "--project-root",
+            name,
+            "--index",
+            &index,
+        ]);
+    }
+    for [first, second, output] in [
+        ["a.pyrx", "b.pyrx", "ab.pyrx"],
+        ["b.pyrx", "a.pyrx", "ba.pyrx"],
+    ] {
+        pyrx(&[
+            "megascope",
+            "merge",
+            "--input",
+            first,
+            "--input",
+            second,
+            "--output",
+            output,
+        ]);
+    }
+    assert_eq!(
+        fs::read(root.path().join("ab.pyrx")).unwrap(),
+        fs::read(root.path().join("ba.pyrx")).unwrap()
+    );
 }

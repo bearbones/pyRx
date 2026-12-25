@@ -35,6 +35,7 @@ pub(super) fn check(
             let mut scan = Scan {
                 module,
                 severity,
+                constants: constants(&module.body),
                 findings: Vec::new(),
             };
             scan.body(&module.body, &module.name, false);
@@ -47,6 +48,7 @@ pub(super) fn check(
 struct Scan<'a> {
     module: &'a Module,
     severity: CheckSeverity,
+    constants: BTreeMap<String, Value>,
     findings: Vec<Finding>,
 }
 
@@ -79,7 +81,7 @@ impl Scan<'_> {
     }
 
     fn report(&mut self, stmt: &StmtWhile, scope: &str) {
-        let Some(stall) = Loop::new(stmt).stalls(stmt) else {
+        let Some(stall) = Loop::new(stmt, &self.constants).stalls(stmt) else {
             return;
         };
         let read = &stall.read;
@@ -112,6 +114,59 @@ impl Scan<'_> {
             None,
         ));
     }
+}
+
+/// Module-level names bound once in the module, to a literal.
+fn constants(body: &[Stmt]) -> BTreeMap<String, Value> {
+    let mut bindings = Changes::default();
+    bindings.visit_body(body);
+    let mut constants = BTreeMap::new();
+    for stmt in body {
+        let (target, value) = match stmt {
+            Stmt::Assign(s) if s.targets.len() == 1 => (&s.targets[0], &*s.value),
+            Stmt::AnnAssign(s) => match &s.value {
+                Some(value) => (&*s.target, &**value),
+                None => continue,
+            },
+            _ => continue,
+        };
+        if let (Expr::Name(name), Some(value)) = (target, literal(value)) {
+            if bindings.0.get(name.id.as_str()) == Some(&1) {
+                constants.insert(name.id.to_string(), value);
+            }
+        }
+    }
+    constants
+}
+
+fn literal(expr: &Expr) -> Option<Value> {
+    Some(match expr {
+        Expr::NoneLiteral(_) => Value::None,
+        Expr::BooleanLiteral(literal) => Value::Bool(literal.value),
+        Expr::StringLiteral(literal) => match literal.value.to_str() {
+            "" => Value::Empty,
+            text => Value::Text(xxh3_64(text.as_bytes())),
+        },
+        Expr::BytesLiteral(literal) => {
+            let bytes: Vec<u8> = literal.value.bytes().collect();
+            if bytes.is_empty() {
+                Value::Empty
+            } else {
+                Value::Text(xxh3_64(&bytes))
+            }
+        }
+        Expr::NumberLiteral(literal) => match &literal.value {
+            Number::Int(int) => match int.as_i64() {
+                Some(value) => Value::Int(value),
+                None => Value::Fixed(xxh3_64(int.to_string().as_bytes())),
+            },
+            Number::Float(value) => Value::Fixed(identity("float", &[value.to_bits()])),
+            Number::Complex { real, imag } => {
+                Value::Fixed(identity("complex", &[real.to_bits(), imag.to_bits()]))
+            }
+        },
+        _ => return None,
+    })
 }
 
 /// Whether a handler of this `try` names an exception that streams raise at the end of
@@ -287,13 +342,19 @@ struct Loop {
 }
 
 impl Loop {
-    fn new(stmt: &StmtWhile) -> Self {
+    fn new(stmt: &StmtWhile, constants: &BTreeMap<String, Value>) -> Self {
         let mut changes = Changes::default();
         changes.visit_expr(&stmt.test);
         changes.visit_body(&stmt.body);
+        let mut used = Names::default();
+        used.visit_stmt(&Stmt::While(stmt.clone()));
+        let used = constants.iter().filter(|(name, _)| used.0.contains(*name));
         Self {
-            state: State::default(),
-            changed: changes.0,
+            state: State {
+                names: used.map(|(name, value)| (name.clone(), *value)).collect(),
+                before_end: BTreeMap::new(),
+            },
+            changed: changes.0.into_keys().collect(),
             assumed: BTreeMap::new(),
             expected: BTreeMap::new(),
             read: None,
@@ -303,12 +364,13 @@ impl Loop {
 
     /// The read that stalls the loop, if the loop reaches a repeating state.
     fn stalls(mut self, stmt: &StmtWhile) -> Option<Stall> {
-        /// Values settle after one iteration per link of a chain of assignments.
-        const ITERATIONS: usize = 6;
         if !self.decide(&stmt.test, true).ok()? {
             return None;
         }
-        for _ in 0..ITERATIONS {
+        // Copying a value through every variable takes one iteration per variable. What
+        // still changes after that never settles.
+        let mut unsettled = 0;
+        loop {
             let before = self.state.clone();
             self.read = None;
             self.rereads = false;
@@ -323,8 +385,18 @@ impl Loop {
                 let rereads = self.rereads;
                 return self.read.map(|read| Stall { read, rereads });
             }
+            unsettled += 1;
+            if unsettled > self.changed.len() {
+                if self.state.before_end != before.before_end {
+                    return None;
+                }
+                for (name, value) in &mut self.state.names {
+                    if before.names.get(name) != Some(value) {
+                        *value = Value::Varying;
+                    }
+                }
+            }
         }
-        None
     }
 
     fn body(&mut self, body: &[Stmt]) -> Result<Flow, Halt> {
@@ -533,13 +605,16 @@ impl Loop {
     }
 
     fn unpack(&mut self, targets: &[Expr], value: Value) -> Result<(), Halt> {
-        let starred = targets.iter().any(|target| target.is_starred_expr());
+        let required = targets
+            .iter()
+            .filter(|target| !target.is_starred_expr())
+            .count();
         let items = match value {
             Value::Empty | Value::NoItems => Some(0),
             Value::OneEmptyItem => Some(1),
             _ => None,
         };
-        if items.is_some_and(|items| items < targets.len() && !starred) {
+        if items.is_some_and(|items| items < required) {
             return Err(VALUE_ERROR);
         }
         for target in targets {
@@ -616,29 +691,10 @@ impl Loop {
         if let Some(name) = dotted(expr) {
             return Ok(lookup(&self.state, &name));
         }
+        if let Some(value) = literal(expr) {
+            return Ok(value);
+        }
         Ok(match expr {
-            Expr::NoneLiteral(_) => Value::None,
-            Expr::BooleanLiteral(literal) => Value::Bool(literal.value),
-            Expr::StringLiteral(literal) => match literal.value.to_str() {
-                "" => Value::Empty,
-                text => Value::Text(xxh3_64(text.as_bytes())),
-            },
-            Expr::BytesLiteral(literal) => {
-                let bytes: Vec<u8> = literal.value.bytes().collect();
-                if bytes.is_empty() {
-                    Value::Empty
-                } else {
-                    Value::Text(xxh3_64(&bytes))
-                }
-            }
-            Expr::NumberLiteral(literal) => match &literal.value {
-                Number::Int(int) => match int.as_i64() {
-                    Some(value) => Value::Int(value),
-                    None => Value::Fixed(xxh3_64(int.to_string().as_bytes())),
-                },
-                Number::Float(value) => Value::Fixed(identity("float", &[value.to_bits()])),
-                Number::Complex { .. } => Value::Varying,
-            },
             Expr::Await(inner) => self.eval(&inner.value)?,
             Expr::Named(named) => {
                 let value = self.eval(&named.value)?;
@@ -666,42 +722,55 @@ impl Loop {
             }
             Expr::BoolOp(op) => {
                 let decisive = op.op == BoolOp::Or;
-                let mut unknown = Vec::new();
-                for operand in &op.values {
-                    let value = self.eval(operand)?;
+                let mut value = Value::Bool(!decisive);
+                for (position, operand) in op.values.iter().enumerate() {
+                    value = self.eval(operand)?;
                     match value.truth() {
-                        Some(truth) if unknown.is_empty() && truth == decisive => {
-                            return Ok(value);
+                        Some(truth) if truth == decisive => break,
+                        Some(_) => {}
+                        None => {
+                            let mut values = vec![value];
+                            for later in &op.values[position + 1..] {
+                                values.push(self.eval_if_reached(later)?);
+                            }
+                            value = Value::derived(op.op.as_str(), &values);
+                            break;
                         }
-                        Some(truth) if truth != decisive => {}
-                        _ => unknown.push(value),
                     }
                 }
-                match unknown.as_slice() {
-                    [] => Value::Bool(!decisive),
-                    values => Value::derived(op.op.as_str(), values),
-                }
+                value
             }
             Expr::If(s) => match self.eval(&s.test)?.truth() {
                 Some(true) => self.eval(&s.body)?,
                 Some(false) => self.eval(&s.orelse)?,
-                None => Value::Varying,
+                None => {
+                    self.eval_if_reached(&s.body)?;
+                    self.eval_if_reached(&s.orelse)?;
+                    Value::Varying
+                }
             },
             Expr::Compare(s) => self.compare(&s.ops, &s.operands)?,
             Expr::Subscript(s) => self.subscript(&s.value, &s.slice)?,
             Expr::Call(call) => self.call(call)?,
             Expr::List(list) if list.elts.is_empty() => Value::NoItems,
-            Expr::Tuple(tuple) => {
-                self.eval_all(&tuple.elts)?;
+            Expr::Lambda(_) => Value::Varying,
+            Expr::Tuple(_) | Expr::List(_) | Expr::Set(_) | Expr::Dict(_) | Expr::FString(_) => {
+                let mut children = Children::default();
+                walk_expr(&mut children, expr);
+                self.eval_all(children.0)?;
                 Value::Varying
             }
-            Expr::List(list) => {
-                self.eval_all(&list.elts)?;
-                Value::Varying
-            }
-            Expr::FString(_) | Expr::Dict(_) | Expr::Set(_) | Expr::Lambda(_) => Value::Varying,
             _ => return Err(Halt::Unknown),
         })
+    }
+
+    /// Evaluate an operand that an unknown condition may skip.
+    fn eval_if_reached(&mut self, expr: &Expr) -> Result<Value, Halt> {
+        let before = self.state.clone();
+        match self.eval(expr) {
+            Ok(value) if self.state == before => Ok(value),
+            _ => Err(Halt::Unknown),
+        }
     }
 
     fn compare(&mut self, ops: &[CmpOp], operands: &[Expr]) -> Result<Value, Halt> {
@@ -748,11 +817,6 @@ impl Loop {
             });
         }
         let right = self.eval(right_expr)?;
-        let equality = match op {
-            CmpOp::Eq | CmpOp::Is => Some(true),
-            CmpOp::NotEq | CmpOp::IsNot => Some(false),
-            _ => None,
-        };
         let by_order = |ordering: std::cmp::Ordering| match op {
             CmpOp::Eq | CmpOp::Is => ordering.is_eq(),
             CmpOp::NotEq | CmpOp::IsNot => ordering.is_ne(),
@@ -769,24 +833,14 @@ impl Loop {
         Ok(match (left, right) {
             (Value::Varying, _) | (_, Value::Varying) => Value::Varying,
             (Value::Int(a), Value::Int(b)) => Value::Bool(by_order(a.cmp(&b))),
-            (Value::Empty, Value::Empty) => Value::Bool(by_order(std::cmp::Ordering::Equal)),
+            _ if left == right => Value::Bool(by_order(std::cmp::Ordering::Equal)),
             (Value::Empty, Value::Text(_) | Value::Tail { .. }) => {
                 Value::Bool(by_order(std::cmp::Ordering::Less))
             }
             (Value::Text(_) | Value::Tail { .. }, Value::Empty) => {
                 Value::Bool(by_order(std::cmp::Ordering::Greater))
             }
-            (Value::Empty, Value::Fixed(_)) | (Value::Fixed(_), Value::Empty) => {
-                let other = if left == Value::Empty {
-                    right_expr
-                } else {
-                    left_expr
-                };
-                match equality {
-                    Some(equal) if is_constant_name(other) => Value::Bool(!equal),
-                    _ => Value::Varying,
-                }
-            }
+            (Value::Empty, Value::Fixed(_)) | (Value::Fixed(_), Value::Empty) => Value::Varying,
             // The reader is not a byte stream, or reports its end in another way.
             _ if left.is_input() && !right.is_text() || right.is_input() && !left.is_text() => {
                 return Err(Halt::Unknown);
@@ -836,6 +890,11 @@ impl Loop {
         let index = self.eval(index)?;
         Ok(match (value, index) {
             (Value::Empty | Value::NoItems, _) => return Err(INDEX_ERROR),
+            (Value::Tail { len, .. }, Value::Int(at)) if at >= len || at < -len => {
+                return Err(INDEX_ERROR);
+            }
+            // The index or the length may change until the access fails.
+            (Value::Varying, _) | (_, Value::Varying) => return Err(Halt::Unknown),
             (Value::OneEmptyItem, Value::Int(0 | -1)) => Value::Empty,
             (Value::OneEmptyItem, Value::Int(_)) => return Err(INDEX_ERROR),
             (_, Value::Empty) => Value::Varying,
@@ -852,6 +911,9 @@ impl Loop {
             Expr::Name(function) => {
                 let args = self.eval_all(&arguments.args)?;
                 self.eval_all(arguments.keywords.iter().map(|keyword| &keyword.value))?;
+                if !arguments.keywords.is_empty() && !matches!(&*function.id, "print" | "int") {
+                    return Err(Halt::Unknown);
+                }
                 function_call(&function.id, &args)
             }
             Expr::Attribute(attr) => {
@@ -863,20 +925,15 @@ impl Loop {
                         None => Err(Halt::Unknown),
                     };
                 }
+                if let Some(receiver) = receiver.as_deref().filter(|_| READS.contains(&method)) {
+                    return self.read(receiver, method, call);
+                }
                 let args = self.eval_all(&arguments.args)?;
                 self.eval_all(arguments.keywords.iter().map(|keyword| &keyword.value))?;
+                if method.ends_with("split") && !arguments.keywords.is_empty() {
+                    return Err(Halt::Unknown);
+                }
                 if let Some(receiver) = &receiver {
-                    if READS.contains(&method) {
-                        // Other parameters belong to a wrapper that may raise at the end.
-                        let known = arguments.keywords.iter().all(|keyword| {
-                            let name = keyword.arg.as_ref().map(|name| name.as_str());
-                            matches!(name, Some("size" | "n" | "bufsize" | "nbytes" | "flags"))
-                        });
-                        if !known || args.len() + arguments.keywords.len() > 2 {
-                            return Err(Halt::Unknown);
-                        }
-                        return self.read(receiver, method, &arguments.args, &args);
-                    }
                     if method == "seek" {
                         return self.seek(receiver, &arguments.args, &args);
                     }
@@ -891,19 +948,37 @@ impl Loop {
         }
     }
 
-    fn read(
-        &mut self,
-        stream: &str,
-        method: &str,
-        exprs: &[Expr],
-        args: &[Value],
-    ) -> Result<Value, Halt> {
+    fn read(&mut self, stream: &str, method: &str, call: &ExprCall) -> Result<Value, Halt> {
+        let mut size = None;
+        let mut exprs = Vec::with_capacity(2);
+        for (position, argument) in call.arguments.args.iter().enumerate() {
+            if position == 0 {
+                size = Some(self.eval(argument)?);
+            }
+            exprs.push(argument);
+        }
+        for keyword in &call.arguments.keywords {
+            match keyword.arg.as_ref().map(|name| name.as_str()) {
+                Some("size" | "n" | "bufsize" | "nbytes") if size.is_none() => {
+                    size = Some(self.eval(&keyword.value)?);
+                }
+                Some("flags") => {}
+                // Other parameters belong to a wrapper that may raise at the end.
+                _ => return Err(Halt::Unknown),
+            }
+            exprs.push(&keyword.value);
+        }
         // `recv()` without a size belongs to message queues and pipes that raise at the
         // end, and `read()` without a size to any object that has a value.
         let sized = matches!(method, "readline" | "read1") || stream.ends_with("stdin");
-        let is_file_name = matches!(args.first(), Some(Value::Text(_)));
+        let is_file_name = matches!(size, Some(Value::Text(_)));
         let own_method = matches!(stream, "self" | "cls");
-        if (args.is_empty() && !sized) || is_file_name || own_method || !is_stream_name(stream) {
+        if (size.is_none() && !sized)
+            || exprs.len() > 2
+            || is_file_name
+            || own_method
+            || !is_stream_name(stream)
+        {
             return Err(Halt::Unknown);
         }
         let mut names = Names::default();
@@ -926,7 +1001,7 @@ impl Loop {
                 _ => Value::Empty,
             });
         }
-        let (true, Some(&Value::Int(size))) = (method == "read", args.first()) else {
+        let (true, Some(Value::Int(size))) = (method == "read", size) else {
             return Err(Halt::Unknown);
         };
         if before_end < 0 || size <= 0 {
@@ -1060,15 +1135,6 @@ fn is_stream_name(name: &str) -> bool {
     !name.split(['.', '_']).any(|word| OTHER.contains(&word))
 }
 
-/// `NAME` or `module.NAME`: a constant by convention, assumed not to be empty.
-fn is_constant_name(expr: &Expr) -> bool {
-    dotted(expr).is_some_and(|name| {
-        let last = name.rsplit('.').next().unwrap_or(&name);
-        last.chars().any(|c| c.is_ascii_uppercase())
-            && !last.chars().any(|c| c.is_ascii_lowercase())
-    })
-}
-
 fn literal_items(expr: &Expr) -> Option<&[Expr]> {
     match expr {
         Expr::Tuple(tuple) => Some(&tuple.elts),
@@ -1124,6 +1190,13 @@ fn function_call(name: &str, args: &[Value]) -> Result<Value, Halt> {
         ("len", [Value::Tail { len, .. }]) => Value::Int(*len),
         ("int" | "float", [Value::Empty, ..]) => return Err(VALUE_ERROR),
         ("ord", [Value::Empty]) => return Err(TYPE_ERROR),
+        ("min" | "max", [Value::Empty | Value::NoItems]) => return Err(VALUE_ERROR),
+        // A value that changes may become one that cannot be converted.
+        ("int" | "float" | "ord" | "chr" | "min" | "max", args)
+            if args.contains(&Value::Varying) =>
+        {
+            return Err(Halt::Unknown);
+        }
         ("bool", [value]) => match value.truth() {
             Some(truth) => Value::Bool(truth),
             None => *value,
@@ -1149,6 +1222,9 @@ fn module_call(module: &str, function: &str, args: &[Value]) -> Option<Result<Va
         ("int", "from_bytes") | ("struct", "calcsize") => Ok(Value::derived(function, args)),
         ("json", "loads") if reads_nothing => Err(JSON_ERROR),
         ("struct", "unpack" | "unpack_from") if reads_nothing => Err(STRUCT_ERROR),
+        ("struct", "unpack" | "unpack_from") if args.contains(&Value::Varying) => {
+            Err(Halt::Unknown)
+        }
         ("struct", "unpack" | "unpack_from") => Ok(Value::derived(function, args)),
         _ => return None,
     })
@@ -1208,6 +1284,16 @@ fn jumps(body: &[Stmt]) -> Jumps {
         .unwrap_or(Jumps::Nowhere)
 }
 
+/// The operands of one expression.
+#[derive(Default)]
+struct Children<'a>(Vec<&'a Expr>);
+
+impl<'a> Visitor<'a> for Children<'a> {
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        self.0.push(expr);
+    }
+}
+
 /// Dotted names an expression reads.
 #[derive(Default)]
 struct Names(BTreeSet<String>);
@@ -1223,9 +1309,9 @@ impl<'a> Visitor<'a> for Names {
     }
 }
 
-/// Dotted names that a loop assigns, or whose object it fills.
+/// How often each dotted name is bound, or its object filled.
 #[derive(Default)]
-struct Changes(BTreeSet<String>);
+struct Changes(BTreeMap<String, usize>);
 
 impl Changes {
     fn target(&mut self, target: &Expr) {
@@ -1234,7 +1320,11 @@ impl Changes {
             Expr::List(list) => list.elts.iter().for_each(|elt| self.target(elt)),
             Expr::Starred(starred) => self.target(&starred.value),
             Expr::Subscript(subscript) => self.target(&subscript.value),
-            _ => self.0.extend(dotted(target)),
+            _ => {
+                if let Some(name) = dotted(target) {
+                    *self.0.entry(name).or_default() += 1;
+                }
+            }
         }
     }
 }
@@ -1245,6 +1335,19 @@ impl<'a> Visitor<'a> for Changes {
             Stmt::Assign(s) => s.targets.iter().for_each(|target| self.target(target)),
             Stmt::AugAssign(s) => self.target(&s.target),
             Stmt::AnnAssign(s) => self.target(&s.target),
+            Stmt::For(s) => self.target(&s.target),
+            Stmt::With(s) => {
+                for item in &s.items {
+                    if let Some(target) = &item.optional_vars {
+                        self.target(target);
+                    }
+                }
+            }
+            Stmt::FunctionDef(s) => {
+                for parameter in &s.parameters {
+                    *self.0.entry(parameter.name().to_string()).or_default() += 1;
+                }
+            }
             _ => {}
         }
         walk_stmt(self, stmt);
@@ -1255,7 +1358,10 @@ impl<'a> Visitor<'a> for Changes {
             Expr::Named(named) => self.target(&named.target),
             Expr::Call(call) => {
                 if let Expr::Attribute(attr) = &*call.func {
-                    if matches!(attr.attr.as_str(), "append" | "extend" | "write") {
+                    if matches!(
+                        attr.attr.as_str(),
+                        "append" | "extend" | "write" | "update" | "writelines"
+                    ) {
                         self.target(&attr.value);
                     }
                 }
