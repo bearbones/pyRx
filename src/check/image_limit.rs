@@ -8,20 +8,19 @@ use crate::model::EdgeConfidence;
 use ruff_python_ast::{Expr, Stmt};
 use std::collections::BTreeMap;
 
-const LIMIT: &str = "PIL.Image.MAX_IMAGE_PIXELS";
+const LIMIT: &str = "MAX_IMAGE_PIXELS";
 
 pub(super) fn check(
     index: &ProgramIndex,
     severity: CheckSeverity,
     entry_points: &[String],
 ) -> (Vec<Finding>, BTreeMap<String, String>) {
-    // Modules that import Pillow may pass its names on.
-    let sources = Sources::load(index, |text| {
-        text.contains("PIL") || text.contains("MAX_IMAGE_PIXELS")
-    });
+    let mut sources = Sources::load(index, |text| text.contains(LIMIT));
     if sources.modules.is_empty() {
         return (Vec::new(), sources.unavailable);
     }
+    // Any module may pass Pillow's names on.
+    sources = Sources::load(index, |_| true);
     let program = Program::new(index, &sources);
     let loaded = loaded_by_others(index, entry_points);
     let mut findings = Vec::new();
@@ -34,7 +33,12 @@ pub(super) fn check(
             module,
             function: None,
         };
-        let is_limit = |target: &Expr| program.resolve(scope, target).as_deref() == Some(LIMIT);
+        let is_limit = |target: &Expr| {
+            let attribute = target.as_attribute_expr();
+            let object = attribute.filter(|a| a.attr.as_str() == LIMIT);
+            let object = object.and_then(|a| program.resolve(scope, &a.value));
+            object.as_deref() == Some("PIL.Image")
+        };
         let mut last = None;
         assigned_attributes(&module.body, &mut |target, value| {
             if is_limit(target) {
@@ -57,7 +61,7 @@ pub(super) fn check(
             line,
             column,
             &entity,
-            vec![entity.clone(), LIMIT.to_string()],
+            vec![entity.clone(), format!("PIL.Image.{LIMIT}")],
             format!(
                 "Module '{}' turns off Pillow's image size limit for the whole process when it is imported",
                 module.name

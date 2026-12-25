@@ -43,6 +43,9 @@ fn pillow_may_come_from_another_module() {
     let images = "from app import Image\nImage.MAX_IMAGE_PIXELS: int | None = None\n";
     let app = "from PIL import Image\nimport images\n";
     assert_eq!(reported(images, app), [2]);
+    let copy = "import app\napp.MAX_IMAGE_PIXELS = None\n";
+    let app = "from PIL.Image import MAX_IMAGE_PIXELS\nimport images\n";
+    assert_eq!(reported(copy, app), [0; 0]);
 }
 
 #[test]
