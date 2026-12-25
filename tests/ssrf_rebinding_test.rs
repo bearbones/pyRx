@@ -1,0 +1,323 @@
+//! `ssrf-dns-rebinding`: a URL is checked by address and then looked up again.
+use pyrx::{
+    bake_program_index,
+    check::{Finding, ResolvedCheckConfig, run_checks},
+    workspace::SourceSelectionOptions,
+};
+use std::fs;
+
+fn findings(files: &[(&str, &str)]) -> Vec<Finding> {
+    let root = tempfile::tempdir().unwrap();
+    for (file, contents) in files {
+        let path = root.path().join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+    let options = SourceSelectionOptions {
+        project_root: Some(root.path().into()),
+        no_cache: true,
+        ..Default::default()
+    };
+    let index = bake_program_index(&options, vec![], 1).unwrap();
+    let mut config = ResolvedCheckConfig::default();
+    config.apply_spec_tokens(["ssrf-dns-rebinding"]).unwrap();
+    let report = run_checks(&index, &config, None, None);
+    assert_eq!(report.summary.failed, 0, "{files:?}");
+    report.findings
+}
+
+const GUARD: &str = "
+import ipaddress
+import socket
+from urllib.parse import urlparse
+
+def is_blocked(address):
+    return ipaddress.ip_address(address).is_private
+
+def check_url(url):
+    host = urlparse(url).hostname
+    for info in socket.getaddrinfo(host, None):
+        if is_blocked(info[4][0]):
+            raise ValueError('private address')
+";
+
+/// Findings for a module that imports the guard above.
+fn with_guard(source: &str) -> Vec<Finding> {
+    findings(&[("guard.py", GUARD), ("app.py", source)])
+}
+
+#[test]
+fn a_request_after_the_check_is_reported_with_both_lines() {
+    let found = with_guard(
+        "
+import requests
+from guard import check_url
+
+def fetch(url):
+    check_url(url)
+    return requests.get(url, timeout=5)
+",
+    );
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!((found[0].file.as_str(), found[0].line), ("app.py", 7));
+    assert!(found[0].message.contains("requests.get()"));
+    assert!(found[0].message.contains("'guard.check_url'"));
+    let lines: Vec<_> = found[0].evidence.iter().map(|step| step.line).collect();
+    assert_eq!(lines, [6, 7]);
+}
+
+#[test]
+fn one_check_followed_by_several_requests_is_one_finding() {
+    let found = with_guard(
+        "
+import requests
+from guard import check_url
+
+def fetch(url, internal):
+    check_url(url)
+    if internal:
+        return requests.get(url)
+    return requests.post(url)
+",
+    );
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].evidence.len(), 3);
+    assert!(found[0].message.contains("as does 1 later request"));
+}
+
+#[test]
+fn a_guard_without_a_lookup_or_an_address_test_does_not_count() {
+    let request = "
+import requests
+from guard import check_url
+
+def fetch(url):
+    check_url(url)
+    return requests.get(url)
+";
+    let by_name = "
+from urllib.parse import urlparse
+def check_url(url):
+    if urlparse(url).hostname not in {'example.org'}:
+        raise ValueError('unknown host')
+";
+    let reachable = "
+import socket
+from urllib.parse import urlparse
+def check_url(url):
+    socket.getaddrinfo(urlparse(url).hostname, None)
+";
+    for guard in [by_name, reachable] {
+        assert!(findings(&[("guard.py", guard), ("app.py", request)]).is_empty());
+    }
+    let networks = "
+import ipaddress
+import socket
+from urllib.parse import urlparse
+BLOCKED = [ipaddress.ip_network('10.0.0.0/8')]
+def check_url(url):
+    address = ipaddress.ip_address(socket.gethostbyname(urlparse(url).hostname))
+    if any(address in network for network in BLOCKED):
+        raise ValueError('private address')
+";
+    assert_eq!(
+        findings(&[("guard.py", networks), ("app.py", request)]).len(),
+        1
+    );
+}
+
+#[test]
+fn the_request_must_go_to_the_checked_url_after_the_check() {
+    for body in [
+        "check_url(url)\n    return requests.get(other)",
+        "requests.get(url)\n    check_url(url)",
+        "return requests.get(url)",
+        "check_url(url)",
+        "check_url(url)\n    return requests.get(url, proxies=PROXIES)",
+    ] {
+        let source = format!(
+            "
+import requests
+from guard import check_url
+PROXIES = {{'https': 'http://egress:3128'}}
+
+def fetch(url, other):
+    {body}
+"
+        );
+        assert!(with_guard(&source).is_empty(), "{body}");
+    }
+    let derived = "
+import requests
+from guard import check_url
+
+def fetch(base):
+    check_url(base)
+    url = f'{base}/status'
+    return requests.get(url)
+";
+    assert_eq!(with_guard(derived).len(), 1);
+}
+
+#[test]
+fn sessions_are_reported_unless_they_connect_in_their_own_way() {
+    let cases = [
+        ("requests.Session()", 1),
+        ("httpx.Client()", 1),
+        ("httpx.Client(transport=Pinned())", 0),
+        ("httpx.Client(**options())", 0),
+        ("make_session()", 1),
+        ("make_pinned_session()", 0),
+        ("unknown_session()", 0),
+    ];
+    for (session, expected) in cases {
+        let source = format!(
+            "
+import httpx
+import requests
+from requests.adapters import HTTPAdapter
+from guard import check_url
+from transports import Pinned, PinnedAdapter, options, unknown_session
+
+def make_session():
+    session = requests.Session()
+    session.mount('https://', HTTPAdapter(max_retries=3))
+    return session
+
+def make_pinned_session():
+    session = requests.Session()
+    session.mount('https://', PinnedAdapter())
+    return session
+
+def fetch(url):
+    check_url(url)
+    session = {session}
+    return session.get(url)
+"
+        );
+        assert_eq!(with_guard(&source).len(), expected, "{session}");
+    }
+}
+
+#[test]
+fn asynchronous_sessions_opened_by_with_are_followed() {
+    let source = "
+import aiohttp
+from guard import check_url
+
+async def fetch(url):
+    check_url(url)
+    async with aiohttp.ClientSession() as session:
+        async with session.get(url) as response:
+            return await response.text()
+";
+    assert_eq!(with_guard(source).len(), 1);
+    let pinned = source.replace("ClientSession()", "ClientSession(connector=pinned(url))");
+    assert!(with_guard(&pinned).is_empty());
+}
+
+#[test]
+fn a_shared_session_passed_as_an_argument_is_followed() {
+    let source = "
+import requests
+from concurrent.futures import ThreadPoolExecutor
+from guard import check_url
+
+POOL = ThreadPoolExecutor()
+_session = None
+
+def shared():
+    global _session
+    if _session is None:
+        _session = requests.Session()
+    return _session
+
+def send(url, session):
+    check_url(url)
+    return session.post(url)
+
+def test_delivery(url):
+    session = shared()
+    return send(url, session=session)
+
+def deliver(url):
+    session = shared()
+    POOL.submit(send, url, session)
+";
+    assert_eq!(with_guard(source).len(), 1);
+    // One caller passes a session that is not known to look names up itself.
+    let mixed = format!("{source}\ndef other(url, pinned):\n    return send(url, pinned)\n");
+    assert!(with_guard(&mixed).is_empty());
+}
+
+#[test]
+fn helpers_that_check_or_send_are_followed_across_modules() {
+    let http = "
+import requests
+def download(address):
+    return requests.get(address).content
+";
+    let source = "
+import asyncio
+from guard import check_url
+from http_helpers import download
+
+def ensure_public(target):
+    check_url(target)
+
+async def fetch(url):
+    await asyncio.to_thread(ensure_public, url)
+    return download(url)
+";
+    let files = [
+        ("guard.py", GUARD),
+        ("http_helpers.py", http),
+        ("app.py", source),
+    ];
+    let found = findings(&files);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].line, 11);
+    assert!(found[0].message.contains("'http_helpers.download'"));
+}
+
+#[test]
+fn urllib_handlers_that_open_the_connection_themselves_are_silent() {
+    let source = "
+import http.client
+import urllib.request
+from guard import check_url
+
+class PinnedHandler(urllib.request.HTTPHandler):
+    def http_open(self, request):
+        return self.do_open(http.client.HTTPConnection, request)
+
+class Redirects(urllib.request.HTTPRedirectHandler):
+    pass
+
+def fetch(url):
+    check_url(url)
+    opener = urllib.request.build_opener(PinnedHandler())
+    return opener.open(url)
+";
+    assert!(with_guard(source).is_empty());
+    let redirects = source.replace("build_opener(PinnedHandler())", "build_opener(Redirects())");
+    assert_eq!(with_guard(&redirects).len(), 1);
+}
+
+#[test]
+fn replacing_the_resolver_pins_the_address() {
+    let source = "
+import socket
+import requests
+from guard import check_url
+
+def pin(host, address):
+    socket.getaddrinfo = lambda *args, **kwargs: [(2, 1, 6, '', (address, 443))]
+
+def fetch(url):
+    check_url(url)
+    pin('example.org', '93.184.216.34')
+    return requests.get(url)
+";
+    assert!(with_guard(source).is_empty());
+}

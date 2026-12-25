@@ -236,6 +236,26 @@ def issue(user: str) -> str:
     )
     .unwrap();
 
+    // ssrf-dns-rebinding
+    fs::write(
+        pkg.join("fetch.py"),
+        r#"import ipaddress
+import socket
+from urllib.parse import urlparse
+import requests
+
+def check_url(url: str) -> None:
+    address = socket.gethostbyname(urlparse(url).hostname)
+    if ipaddress.ip_address(address).is_private:
+        raise ValueError("private address")
+
+def fetch(url: str) -> bytes:
+    check_url(url)
+    return requests.get(url).content
+"#,
+    )
+    .unwrap();
+
     // Entry point wiring everything together
     fs::write(
         pkg.join("entry.py"),

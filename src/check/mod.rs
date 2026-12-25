@@ -13,6 +13,7 @@ mod receive_buffers;
 mod signing_keys;
 mod source;
 pub mod sprawl;
+mod ssrf;
 mod syntax;
 
 use crate::diff::parse_unified_diff;
@@ -236,6 +237,13 @@ pub const ALL_CHECKS: &[CheckDescriptor] = &[
         default_enabled: false,
         default_severity: CheckSeverity::Error,
         description: "Token and cookie signing keys that fall back to a string literal when an environment variable is unset",
+    },
+    CheckDescriptor {
+        name: "ssrf-dns-rebinding",
+        category: "security",
+        default_enabled: false,
+        default_severity: CheckSeverity::Warning,
+        description: "URLs whose host is resolved and checked, then resolved again by an HTTP client that is not bound to the checked address",
     },
 ];
 
@@ -1156,6 +1164,12 @@ pub fn run_checks(
     if cfg.enabled_checks.contains("signing-key-fallback") {
         let sev = cfg.severities["signing-key-fallback"];
         let (findings, unavailable) = signing_keys::check(index, sev);
+        raw_findings.extend(findings);
+        check_failures.extend(unavailable);
+    }
+    if cfg.enabled_checks.contains("ssrf-dns-rebinding") {
+        let sev = cfg.severities["ssrf-dns-rebinding"];
+        let (findings, unavailable) = ssrf::check(index, sev);
         raw_findings.extend(findings);
         check_failures.extend(unavailable);
     }
