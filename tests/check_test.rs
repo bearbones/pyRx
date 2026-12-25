@@ -88,6 +88,19 @@ def receive(host: str):
     .unwrap();
 
     fs::write(
+        pkg.join("json_contains.py"),
+        r#"from sqlalchemy import JSON, Column
+
+class Item:
+    tags = Column(JSON)
+
+def tagged(session, tag: str):
+    return session.query(Item).filter(Item.tags.contains([tag]))
+"#,
+    )
+    .unwrap();
+
+    fs::write(
         pkg.join("sprawl_b.py"),
         r#"import os
 from typing import TypedDict

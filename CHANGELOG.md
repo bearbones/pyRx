@@ -9,8 +9,9 @@ All notable changes to `pyRx` (`pyrx`) will be documented in this file.
 - Make the output of `megascope merge` independent of the order of its inputs.
 - Add the opt-in check `request-path-traversal`: file paths joined from an upload's filename or another request value without a check that they stay inside the directory.
 - Add the opt-in check `signing-key-fallback`: token, cookie and webhook signing keys that fall back to a string literal when an environment variable is unset.
-- Add the opt-in check `unescaped-query-join`: `key=value` pairs joined with `&` around values that are not escaped.
 - Add the opt-in check `zmq-pickle-receive`: `recv_pyobj()` calls on ZeroMQ sockets with a network address; unpickling the message runs code chosen by its sender.
+- Add the opt-in check `json-column-contains`: SQLAlchemy `.contains()` with a dict or list on a `JSON` column, which compares text; only `JSONB` tests containment.
+- Add the opt-in check `unescaped-query-join`: `key=value` pairs joined with `&` around values that are not escaped.
 - Add the opt-in check `awaitable-truth-test`: conditions that test an unawaited coroutine, which is always true.
 - Add the opt-in check `ssrf-dns-rebinding`: URLs whose host is resolved and checked for private addresses, and then resolved again by the HTTP client.
 - Add the opt-in check `stalled-read-loop`: `while` loops that never end once their stream has no more data.
