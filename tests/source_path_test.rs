@@ -1,3 +1,4 @@
+use pyrx::workspace::{SourceSelectionOptions, WorkspaceConfig, select_sources};
 use std::{fs, path::Path, process::Command};
 
 fn write(root: &Path, files: &[(&str, &str)]) {
@@ -126,6 +127,14 @@ fn a_relative_source_does_not_depend_on_the_project_root() {
     let below = ["--project-root", "scanner", "--source", "scanner/cli.py"];
     assert_eq!(check(root, &below), module("cli.py", "cli"));
 
+    // Checks that read the source again must find a file outside the root.
+    let outside = ["--project-root", "plain", "--checks", "stalled-read-loop"];
+    let outside = [&outside[..], &["--source", "scanner/cli.py"]].concat();
+    assert_eq!(
+        check(root, &outside),
+        module("../scanner/cli.py", "scanner.cli")
+    );
+
     write(root, &[("pyproject.toml", "[project]\nname = 'x'\n")]);
     let found = check(&root.join("scanner"), &["--source", "sub/deep.py"]);
     assert_eq!(found, deep);
@@ -136,7 +145,33 @@ fn a_relative_source_does_not_depend_on_the_project_root() {
 #[test]
 fn discovery_from_an_unmarked_file_uses_its_directory() {
     let root = package();
-    let config = pyrx::workspace::WorkspaceConfig::discover(&root.path().join("plain/tool.py"));
+    let config = WorkspaceConfig::discover(&root.path().join("plain/tool.py"));
     let expected = root.path().join("plain").canonicalize().unwrap();
     assert_eq!(config.project_root, expected);
+
+    // The tests run in the root of this repository.
+    let config = WorkspaceConfig::discover(Path::new("Cargo.toml"));
+    let expected = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .canonicalize()
+        .unwrap();
+    assert_eq!(config.project_root, expected);
+}
+
+#[test]
+fn skills_outside_the_selected_directories_are_ignored() {
+    let root = package();
+    let skill = |name: &str| {
+        let (text, script) = (format!("{name}/SKILL.md"), format!("{name}/scripts/run.py"));
+        write(root.path(), &[(&text, ""), (&script, "")]);
+    };
+    skill("unrelated");
+    skill("plain");
+    let sources = ["plain/tool.py", "scanner/cli.py"].map(|source| root.path().join(source));
+    let options = SourceSelectionOptions {
+        sources: sources.to_vec(),
+        ..Default::default()
+    };
+    let (config, _) = select_sources(&options).unwrap();
+    let expected = ["plain.scripts.run.<module>", "plain.scripts.run.main"];
+    assert_eq!(config.entry_points, expected);
 }

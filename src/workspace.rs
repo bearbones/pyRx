@@ -52,15 +52,19 @@ pub struct SourceSelectionOptions {
 impl WorkspaceConfig {
     pub fn discover(start_dir: &Path) -> Self {
         let start_dir = match start_dir.parent() {
-            Some(parent) if start_dir.is_file() => parent,
-            _ => start_dir,
+            // `tool.py` has an empty parent.
+            Some(parent) if start_dir.is_file() => canonical(&Path::new(".").join(parent)),
+            _ => canonical(start_dir),
         };
-        let start_dir = canonical(start_dir);
         Self::at_root(find_project_root(&start_dir).unwrap_or(&start_dir))
     }
 
     /// Explicit project roots must not inherit a containing repository's package roots.
     pub fn at_root(root: &Path) -> Self {
+        Self::with_skills_in(root, &[canonical(root)])
+    }
+
+    fn with_skills_in(root: &Path, skill_trees: &[PathBuf]) -> Self {
         let project_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         let mut config = WorkspaceConfig {
             framework_entry_points: true,
@@ -108,7 +112,9 @@ impl WorkspaceConfig {
         config.package_roots.dedup();
 
         // Discover SKILL.md scripts (`**/SKILL.md` -> sibling `scripts/*.py`)
-        discover_skill_scripts(&project_root, &mut config);
+        for tree in skill_trees {
+            discover_skill_scripts(tree, &mut config);
+        }
 
         config.entry_points.sort();
         config.entry_points.dedup();
@@ -129,17 +135,19 @@ impl WorkspaceConfig {
                 return s;
             }
         }
-        if let Ok(canon_abs) = fs::canonicalize(path) {
-            if let Ok(canon_root) = fs::canonicalize(&self.project_root) {
-                if let Ok(stripped) = canon_abs.strip_prefix(&canon_root) {
-                    let s = path_to_slash(stripped);
-                    if !s.is_empty() {
-                        return s;
-                    }
-                }
-            }
-        }
-        path_to_slash(path)
+        let root = canonical(&self.project_root);
+        let abs = canonical(&abs);
+        let shared = root
+            .components()
+            .zip(abs.components())
+            .take_while(|(a, b)| a == b)
+            .count();
+        // A file outside the root, such as `../tool.py`, can still be opened from the root.
+        let mut parts = vec![".."; root.components().count() - shared];
+        let below: PathBuf = abs.components().skip(shared).collect();
+        let below = path_to_slash(&below);
+        parts.push(&below);
+        parts.join("/")
     }
 
     /// Infers the Python module qualified name and whether it's an `__init__.py` package.
@@ -185,7 +193,10 @@ impl WorkspaceConfig {
 
         // Fallback: derive from rel_path
         let clean = rel_path.trim_start_matches("./");
-        let mut parts: Vec<&str> = clean.split('/').filter(|p| !p.is_empty()).collect();
+        let mut parts: Vec<&str> = clean
+            .split('/')
+            .filter(|p| !p.is_empty() && *p != "..")
+            .collect();
         if parts.first() == Some(&"src") && parts.len() > 1 {
             parts.remove(0);
         }
@@ -252,7 +263,7 @@ pub fn select_sources(
     let mut ws = if let Some(explicit_root) = &opts.project_root {
         WorkspaceConfig::at_root(explicit_root)
     } else {
-        WorkspaceConfig::at_root(&root_for_sources(&working_dir, &opts.sources))
+        config_for_sources(&working_dir, &opts.sources)
     };
 
     for ep in &opts.extra_entry_points {
@@ -487,27 +498,34 @@ fn find_project_root(start: &Path) -> Option<&Path> {
     })
 }
 
-/// The marked project of the first source. Without one, the closest directory that contains
-/// all sources and is not inside a package, so that each source has a path below the root
-/// and an importable name.
-fn root_for_sources(working_dir: &Path, sources: &[PathBuf]) -> PathBuf {
-    let mut dirs = sources.iter().map(|source| {
-        // `.` and `..` have no file name.
-        let dir = match source.parent() {
-            Some(parent) if source.file_name().is_some() => parent,
-            _ => source,
-        };
-        canonical(&working_dir.join(dir))
-    });
-    let mut root = dirs.next().unwrap_or_else(|| canonical(working_dir));
-    if let Some(marked) = find_project_root(&root) {
-        return marked.to_path_buf();
+/// The marked project of the first source. Without one, the root is the closest directory
+/// that contains all sources and is not inside a package, so that each source has a path
+/// below the root and an importable name.
+fn config_for_sources(working_dir: &Path, sources: &[PathBuf]) -> WorkspaceConfig {
+    let dirs: Vec<PathBuf> = sources
+        .iter()
+        .map(|source| {
+            // `.` and `..` have no file name.
+            let dir = match source.parent() {
+                Some(parent) if source.file_name().is_some() => parent,
+                _ => source,
+            };
+            canonical(&working_dir.join(dir))
+        })
+        .collect();
+    let Some(first) = dirs.first() else {
+        return WorkspaceConfig::discover(working_dir);
+    };
+    if let Some(marked) = find_project_root(first) {
+        return WorkspaceConfig::at_root(marked);
     }
-    for dir in dirs {
+    let mut root = first.clone();
+    for dir in &dirs {
         while !dir.starts_with(&root) && root.pop() {}
     }
-    while !sources.is_empty() && root.join("__init__.py").is_file() && root.pop() {}
-    root
+    while root.join("__init__.py").is_file() && root.pop() {}
+    // The root can be as wide as a home directory, so do not search all of it.
+    WorkspaceConfig::with_skills_in(&root, &dirs)
 }
 
 fn parse_pyproject_toml(content: &str, project_root: &Path, config: &mut WorkspaceConfig) {
@@ -657,9 +675,9 @@ fn extract_toml_entry_points(tbl: &toml::map::Map<String, toml::Value>, out: &mu
     }
 }
 
-fn discover_skill_scripts(project_root: &Path, config: &mut WorkspaceConfig) {
+fn discover_skill_scripts(tree: &Path, config: &mut WorkspaceConfig) {
     let mut skill_dirs = BTreeSet::new();
-    for entry in WalkDir::new(project_root)
+    for entry in WalkDir::new(tree)
         .max_depth(5)
         .follow_links(false)
         .into_iter()
