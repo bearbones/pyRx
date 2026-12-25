@@ -102,7 +102,7 @@ fn searches_for_env_file(call: &CallEdge) -> bool {
 /// Modules that run on behalf of other code, with an import that loads them: those
 /// imported by a module that is not a test, those named by an entry point such as a
 /// console script (no import), and the packages that contain either.
-fn loaded_by_others<'a>(
+pub(super) fn loaded_by_others<'a>(
     index: &'a ProgramIndex,
     entry_points: &[String],
 ) -> BTreeMap<String, Option<&'a ImportEdge>> {
