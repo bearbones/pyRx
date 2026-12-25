@@ -351,13 +351,22 @@ fn in_fetch(body: &str) -> usize {
     let body = body.replace('\n', "\n    ");
     let source = format!(
         "
+import aiohttp
 import asyncio
 import socket
 import ipaddress
+from typing import cast
 import requests
 from urllib.parse import urlparse as parse
 from guard import check_url
 from clients import SESSION, PINNED
+
+def lookup(url):
+    return socket.gethostbyname(parse(url).hostname)
+
+def checked(policy, url):
+    check_url(url)
+    return url
 
 async def fetch(url, other, data):
     {body}
@@ -389,6 +398,11 @@ if ipaddress.ip_address(address).is_private:
         ("requests.get(other)", 0),
         ("requests.get(url.replace(parse(url).hostname, address))", 0),
         ("requests.get(f'https://{address}/')", 0),
+        (
+            "url = url.replace(parse(url).hostname, address)\nrequests.get(url)",
+            0,
+        ),
+        ("url = url.rstrip('/')\nrequests.get(url)", 1),
     ] {
         assert_eq!(
             in_fetch(&format!("{check}{request}")),
@@ -416,6 +430,21 @@ fn requests_are_matched_to_the_check_that_precedes_them() {
         ("check_url(url)\nSESSION.get(url)", 1),
         ("check_url(url)\nPINNED.get(url)", 0),
         ("check_url(url)\nSESSION.get(url, proxies=data)", 0),
+        ("check_url(url)\naiohttp.request('GET', url)", 1),
+        (
+            "check_url(url)\naiohttp.request('GET', url, connector=data)",
+            0,
+        ),
+        ("check_url(url)\nrequests.get(cast(str, url))", 1),
+        (
+            "check_url(url)\nurl = 'https://192.0.2.1/'\nrequests.get(url)",
+            0,
+        ),
+        ("requests.get(checked(other, url=url))", 1),
+        (
+            "if ipaddress.ip_address(lookup(url)).is_private:\n    raise ValueError()\nrequests.get(url)",
+            1,
+        ),
     ] {
         assert_eq!(in_fetch(body), expected, "{body}");
     }
@@ -514,4 +543,51 @@ def fetch(host):
     let found = findings(&[("app.py", source)]);
     let lines = found[0].evidence.iter().map(|step| step.line);
     assert_eq!(Vec::from_iter(lines), [14, 10, 7, 15]);
+}
+
+#[test]
+fn a_resolver_restored_by_a_context_manager_covers_only_its_body() {
+    let source = "
+import socket
+import requests
+from guard import check_url
+
+class Pinned:
+    def __enter__(self):
+        self.original = socket.getaddrinfo
+        socket.getaddrinfo = self.lookup
+    def __exit__(self, *args):
+        socket.getaddrinfo = self.original
+
+def fetch(url):
+    check_url(url)
+    return requests.get(url)
+";
+    assert_eq!(with_guard(source).len(), 1);
+}
+
+#[test]
+fn a_client_passed_to_a_helper_keeps_the_place_of_the_request() {
+    let source = "
+import requests
+from guard import check_url
+
+def send(session, url):
+    return session.get(url)
+
+def fetch(url):
+    check_url(url)
+    return send(requests.Session(), url)
+
+def internal(session):
+    return send(session, 'http://localhost/')
+";
+    let found = with_guard(source);
+    let lines = found[0].evidence.iter().map(|step| step.line);
+    assert_eq!(Vec::from_iter(lines), [9, 11, 10, 6]);
+    let mounted = source.replace(
+        "    return session.get(url)",
+        "    session.mount('https://', PinnedAdapter())\n    return session.get(url)",
+    );
+    assert_eq!(with_guard(&mounted).len(), 0);
 }
