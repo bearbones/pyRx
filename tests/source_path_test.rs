@@ -149,6 +149,20 @@ fn discovery_from_an_unmarked_file_uses_its_directory() {
     let expected = root.path().join("plain").canonicalize().unwrap();
     assert_eq!(config.project_root, expected);
 
+    // An empty `.git` directory is not a repository.
+    fs::create_dir(root.path().join(".git")).unwrap();
+    let config = WorkspaceConfig::discover(&root.path().join("plain/tool.py"));
+    assert_eq!(config.project_root, expected);
+
+    // A repository, and a linked worktree.
+    let repository = root.path().canonicalize().unwrap();
+    write(root.path(), &[(".git/HEAD", "ref: refs/heads/main\n")]);
+    let config = WorkspaceConfig::discover(&root.path().join("plain/tool.py"));
+    assert_eq!(config.project_root, repository);
+    write(root.path(), &[("plain/.git", "gitdir: elsewhere\n")]);
+    let config = WorkspaceConfig::discover(&root.path().join("plain/tool.py"));
+    assert_eq!(config.project_root, expected);
+
     // The tests run in the root of this repository.
     let config = WorkspaceConfig::discover(Path::new("Cargo.toml"));
     let expected = Path::new(env!("CARGO_MANIFEST_DIR"))
