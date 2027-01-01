@@ -6,7 +6,7 @@
 
 ## What It Detects
 
-Detects lightweight non-test modules that directly or transitively import heavyweight third-party packages (`torch`, `tensorflow`, `pandas`, `scipy`, `sklearn`, `matplotlib`, `cv2`, `grpc`, `boto3`, `sqlalchemy`, `playwright`, `selenium`, or custom `heavy_modules`) at module top-level load time (`is_lazy == false` and outside `if TYPE_CHECKING:`).
+Detects lightweight non-test modules that directly or transitively import heavyweight third-party packages (`torch`, `tensorflow`, `pandas`, `scipy`, `sklearn`, `matplotlib`, `transformers`, `grpc`, `boto3`, `sqlalchemy`, or custom `heavy_modules`) at module top-level load time (`is_lazy == false` and outside `if TYPE_CHECKING:`).
 
 Importing heavyweight packages eagerly at module top level adds hundreds of milliseconds (or seconds) to CLI startup (`--help`, tab-completion, lightweight subcommands) and test collection even when the heavy functionality is never invoked on that execution path.
 

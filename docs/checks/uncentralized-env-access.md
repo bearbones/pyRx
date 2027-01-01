@@ -16,14 +16,7 @@ When environment variables are read ad-hoc throughout business logic modules:
 ## How Configuration Modules Are Determined
 
 `pyRx` classifies a module as a **configuration module** (where reading `os.environ` / `os.getenv` is expected) if any of the following hold:
-1. Any dot-separated segment of its module path or its file stem matches one of the built-in configuration module names:
-   - `config` (or `*_config`, `config_*`)
-   - `settings` (or `*_settings`, `settings_*`)
-   - `env` (or `*_env`, `env_*`)
-   - `constants`
-   - `cli`
-   - `__main__`
-   - `conftest`
+1. Any dot-separated segment of its module name contains `config`, `settings` or `env`, or equals `constants`, `cli`, `main`, `__main__` or `conftest`. These built-in matches ignore case.
 2. Its module name or file path matches any custom pattern listed in `config_modules` in `.pyrx.toml` (or `[tool.pyrx]` in `pyproject.toml`).
 
 Any module that does not match these criteria is treated as a **non-config module**.
@@ -62,7 +55,7 @@ You can customize which modules are recognized as configuration boundaries or ad
 
 ```toml
 # .pyrx.toml
-config_modules = ["config", "settings", "env", "constants", "cli", "__main__", "conftest", "pkg.bootstrap"]
+config_modules = ["config", "settings", "env", "constants", "cli", "main", "__main__", "conftest", "pkg.bootstrap"]
 
 [rules.uncentralized-env-access]
 severity = "warning"

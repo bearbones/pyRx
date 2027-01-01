@@ -74,7 +74,7 @@ fail_on = "warning"
 checks = ["all", "-unused-parameter"]
 
 # Customize configuration module patterns for uncentralized-env-access
-config_modules = ["config", "settings", "env", "constants", "cli", "__main__", "conftest"]
+config_modules = ["config", "settings", "env", "constants", "cli", "main", "__main__", "conftest"]
 
 # Declare additional public API entry points for dead-code / test-only-production-code
 entry_points = ["my_pkg.plugins:*", "my_pkg.public_api"]
