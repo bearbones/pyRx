@@ -170,7 +170,7 @@ Explicit codemods reject stale or incomplete source indexes and syntactically in
 
 | Code | Meaning |
 | :---: | :--- |
-| `0` | Clean check run, or non-empty `megascope` query result |
+| `0` | Clean check run, successful `--write-baseline` (even with findings), or non-empty `megascope` query result |
 | `1` | Check findings reported at/above `--fail-on` (and not configured with `fail = false`), or empty query result / `not_found` |
 | `2` | CLI usage or configuration error |
 | `3` | Index error, corrupted `.pyrx` checksum, or parse failure |

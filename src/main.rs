@@ -1415,7 +1415,7 @@ fn print_check_help() {
            --output <file>                      Write report to file\n  \
            --fail-on <sev>                      Exit 1 threshold: note|warning|error|none (default: warning)\n  \
            --baseline <file>                    Filter findings against a baseline file\n  \
-           --write-baseline <file>              Record current findings to a baseline file\n  \
+           --write-baseline <file>              Write current findings to a baseline file and exit 0 on success\n  \
            --patch-file <file>                  Keep findings affected by a unified diff\n  \
            --git-base <rev>                     Keep findings affected since a git revision\n  \
            --diff-scope impact|lines            Patch filter mode (default: impact)\n  \
