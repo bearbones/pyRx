@@ -284,15 +284,15 @@ fn tarjan_sccs(adj: &BTreeMap<String, BTreeSet<String>>) -> Vec<Vec<String>> {
         adj: &'a BTreeMap<String, BTreeSet<String>>,
         index: usize,
         indices: BTreeMap<String, usize>,
-        lowlink: BTreeMap<String, usize>,
         stack: Vec<String>,
         on_stack: BTreeSet<String>,
         sccs: Vec<Vec<String>>,
     }
 
-    fn strongconnect(v: &str, st: &mut TarjanState<'_>) {
-        st.indices.insert(v.to_string(), st.index);
-        st.lowlink.insert(v.to_string(), st.index);
+    fn strongconnect(v: &str, st: &mut TarjanState<'_>) -> usize {
+        let index = st.index;
+        let mut lowlink = index;
+        st.indices.insert(v.to_string(), index);
         st.index += 1;
         st.stack.push(v.to_string());
         st.on_stack.insert(v.to_string());
@@ -300,19 +300,14 @@ fn tarjan_sccs(adj: &BTreeMap<String, BTreeSet<String>>) -> Vec<Vec<String>> {
         if let Some(neighbors) = st.adj.get(v) {
             for w in neighbors {
                 if !st.indices.contains_key(w) {
-                    strongconnect(w, st);
-                    let lw = st.lowlink[w];
-                    let lv = st.lowlink.get_mut(v).unwrap();
-                    *lv = (*lv).min(lw);
+                    lowlink = lowlink.min(strongconnect(w, st));
                 } else if st.on_stack.contains(w) {
-                    let iw = st.indices[w];
-                    let lv = st.lowlink.get_mut(v).unwrap();
-                    *lv = (*lv).min(iw);
+                    lowlink = lowlink.min(st.indices[w]);
                 }
             }
         }
 
-        if st.lowlink[v] == st.indices[v] {
+        if lowlink == index {
             let mut scc = Vec::new();
             while let Some(w) = st.stack.pop() {
                 st.on_stack.remove(&w);
@@ -323,13 +318,13 @@ fn tarjan_sccs(adj: &BTreeMap<String, BTreeSet<String>>) -> Vec<Vec<String>> {
             }
             st.sccs.push(scc);
         }
+        lowlink
     }
 
     let mut st = TarjanState {
         adj,
         index: 0,
         indices: BTreeMap::new(),
-        lowlink: BTreeMap::new(),
         stack: Vec::new(),
         on_stack: BTreeSet::new(),
         sccs: Vec::new(),
