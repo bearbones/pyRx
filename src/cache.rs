@@ -19,10 +19,19 @@ pub struct CacheStats {
 }
 
 #[derive(Serialize, Deserialize)]
-struct CachedModule {
+struct CachedModule<T> {
     key: u64,
     checksum: u64,
-    shard: ModuleShard,
+    shard: T,
+}
+
+fn encode_entry(key: u64, shard: &ModuleShard) -> serde_json::Result<Vec<u8>> {
+    let checksum = xxh3_64(&serde_json::to_vec(shard)?);
+    serde_json::to_vec(&CachedModule {
+        key,
+        checksum,
+        shard,
+    })
 }
 
 pub(crate) struct ModuleCache {
@@ -50,6 +59,10 @@ impl ModuleCache {
                 .as_bytes(),
             )
         });
+        #[expect(
+            clippy::unwrap_used,
+            reason = "a u64 and sequences of strings always serialize to an in-memory JSON buffer"
+        )]
         let context = xxh3_64(
             &serde_json::to_vec(&(frontend, &ws.entry_points, &ws.skill_entry_points)).unwrap(),
         );
@@ -70,6 +83,10 @@ impl ModuleCache {
             }
         };
         let fingerprint = xxh3_64(&bytes);
+        #[expect(
+            clippy::unwrap_used,
+            reason = "the cache key contains only JSON scalars written to an in-memory buffer"
+        )]
         let key = xxh3_64(
             &serde_json::to_vec(&(
                 self.context,
@@ -88,7 +105,7 @@ impl ModuleCache {
             .map(|dir| dir.join(format!("{:016x}.json", xxh3_64(module.rel_path.as_bytes()))));
         if let Some(path) = &path {
             if let Ok(data) = fs::read(path) {
-                if let Ok(cached) = serde_json::from_slice::<CachedModule>(&data) {
+                if let Ok(cached) = serde_json::from_slice::<CachedModule<ModuleShard>>(&data) {
                     if cached.key == key
                         && cached.shard.fingerprint == fingerprint
                         && cached.shard.file == module.rel_path
@@ -113,24 +130,14 @@ impl ModuleCache {
             fingerprint,
             ws,
         );
-        if shard.outcome == ParseOutcome::Indexed {
-            if let Some(path) = path {
-                let checksum = xxh3_64(&serde_json::to_vec(&shard).unwrap());
-                let cached = CachedModule {
-                    key,
-                    checksum,
-                    shard: shard.clone(),
-                };
-                if let Some(parent) = path.parent() {
-                    if fs::create_dir_all(parent).is_ok() {
-                        // A cache is optional: read-only directories and failed writes cannot change analysis.
-                        let _ = crate::snapshot::write_file_atomically(
-                            &path,
-                            &serde_json::to_vec(&cached).unwrap(),
-                        );
-                    }
-                }
-            }
+        // Cache encoding and writes are both best effort.
+        if shard.outcome == ParseOutcome::Indexed
+            && let Some(path) = path
+            && let Some(parent) = path.parent()
+            && fs::create_dir_all(parent).is_ok()
+            && let Ok(data) = encode_entry(key, &shard)
+        {
+            let _ = crate::snapshot::write_file_atomically(&path, &data);
         }
         shard
     }

@@ -460,7 +460,7 @@ fn format_constructor_inner_args(
 fn expand_morph_template(tmpl: &str, call_slice: &str, callee_s: &str, args_s: &str) -> String {
     let mut out = String::with_capacity(tmpl.len() + call_slice.len());
     let mut rest = tmpl;
-    while !rest.is_empty() {
+    while let Some(ch) = rest.chars().next() {
         if let Some(after) = rest.strip_prefix("{call}") {
             out.push_str(call_slice);
             rest = after;
@@ -471,7 +471,6 @@ fn expand_morph_template(tmpl: &str, call_slice: &str, callee_s: &str, args_s: &
             out.push_str(args_s);
             rest = after;
         } else {
-            let ch = rest.chars().next().unwrap();
             out.push(ch);
             rest = &rest[ch.len_utf8()..];
         }

@@ -357,6 +357,14 @@ impl<'a> ModuleAstIndexer<'a> {
         self.scope_stack.last_mut().expect("scope stack non-empty")
     }
 
+    #[expect(
+        clippy::unwrap_used,
+        reason = "each scope visitor pushes its own frame before visiting children and pops it on return"
+    )]
+    fn pop_scope(&mut self) -> ScopeFrame {
+        self.scope_stack.pop().unwrap()
+    }
+
     fn in_type_checking(&self) -> bool {
         self.guard_stack
             .iter()
@@ -479,7 +487,7 @@ impl<'a> ModuleAstIndexer<'a> {
             self.visit_stmt(stmt);
         }
 
-        let mod_frame = self.scope_stack.pop().unwrap();
+        let mod_frame = self.pop_scope();
         let (sl, sc, el, ec, bs, be) = self.span_info(module.range);
         let is_configured_ep = self.is_configured_entry_point(&mod_qname, "<module>");
         let is_skill_ep = self.is_skill_script_entry_point(&mod_qname);
@@ -1315,7 +1323,7 @@ impl<'a> ModuleAstIndexer<'a> {
             self.visit_stmt(stmt);
         }
 
-        let cls_frame = self.scope_stack.pop().unwrap();
+        let cls_frame = self.pop_scope();
         let (sl, sc, el, ec, bs, be) = self.span_info(cls.range);
         let is_exported = self.is_exported_name(&cls_name, &None);
         let is_test_ep = self.is_test_module && cls_name.starts_with("Test");
@@ -1666,7 +1674,7 @@ impl<'a> ModuleAstIndexer<'a> {
         }
         self.guard_stack.truncate(asserted);
 
-        let fn_frame = self.scope_stack.pop().unwrap();
+        let fn_frame = self.pop_scope();
         let is_stub = is_stub_function_body(&func.body);
         for p in &mut raw_params {
             p.used_in_body =
@@ -1931,7 +1939,7 @@ impl<'a> ModuleAstIndexer<'a> {
                     comp_counter: 0,
                 });
                 self.visit_expr(&lam.body);
-                let lam_frame = self.scope_stack.pop().unwrap();
+                let lam_frame = self.pop_scope();
                 self.entities.push(EntityNode {
                     usr: lam_usr,
                     qualified_name: lam_qname,

@@ -151,7 +151,7 @@ impl<'a> Paths<'a> {
             let mut changed = false;
             for (caller, callee, param, names, end) in &passes {
                 if self.guarded[callee.qname.as_str()].contains_key(*param) {
-                    let guarded = self.guarded.get_mut(caller).unwrap();
+                    let guarded = self.guarded.entry(caller).or_default();
                     for name in names {
                         changed |= guarded.entry(name.clone()).or_default().insert(*end);
                     }
@@ -255,6 +255,10 @@ impl<'a> Paths<'a> {
         sinks: BTreeMap<Sink, Steps<'a>>,
         severity: CheckSeverity,
     ) -> Finding {
+        #[expect(
+            clippy::unwrap_used,
+            reason = "a request value is recorded only when inserting a sink, and none are removed"
+        )]
         let (first, _) = sinks.first_key_value().unwrap();
         let others = match sinks.len() - 1 {
             0 => String::new(),

@@ -173,8 +173,7 @@ impl WorkspaceConfig {
                     .components()
                     .filter_map(|c| c.as_os_str().to_str().map(|s| s.to_string()))
                     .collect();
-                if !parts.is_empty() {
-                    let last = parts.pop().unwrap();
+                if let Some(last) = parts.pop() {
                     if last == "__init__.py" {
                         if !parts.is_empty() {
                             return (parts.join("."), true);
@@ -605,10 +604,18 @@ fn parse_pyproject_toml(content: &str, project_root: &Path, config: &mut Workspa
                             {
                                 continue;
                             }
+                            #[expect(
+                                clippy::unwrap_used,
+                                reason = "a pyproject.toml file under the workspace has a parent"
+                            )]
                             let member_dir = entry.path().parent().unwrap();
                             if member_dir == project_root {
                                 continue;
                             }
+                            #[expect(
+                                clippy::unwrap_used,
+                                reason = "WalkDir starts at project_root and preserves its path prefix"
+                            )]
                             let relative =
                                 path_to_slash(member_dir.strip_prefix(project_root).unwrap());
                             if matches("members", &relative) && !matches("exclude", &relative) {

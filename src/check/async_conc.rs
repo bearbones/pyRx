@@ -120,25 +120,25 @@ pub fn check_lock_order_inversion(index: &ProgramIndex, severity: CheckSeverity)
     let mut order_edges: Vec<LockOrderEdge> = Vec::new();
 
     // 3a. Nested `with lock_a: with lock_b:` or call sites under `with lock_a:`
+    let mut held_locks = Vec::new();
     for ctx in &index.contexts {
-        let held_locks: Vec<&WithScope> = ctx
-            .with_scopes
-            .iter()
-            .filter(|w| w.lock_identity.is_some())
-            .collect();
+        held_locks.clear();
+        held_locks.extend(
+            ctx.with_scopes
+                .iter()
+                .filter_map(|w| Some((w.lock_identity.as_ref()?, w.line))),
+        );
 
         // Nested locks active simultaneously in `ctx.with_scopes`
-        for i in 0..held_locks.len() {
-            for j in (i + 1)..held_locks.len() {
-                let l1 = held_locks[i].lock_identity.as_ref().unwrap();
-                let l2 = held_locks[j].lock_identity.as_ref().unwrap();
+        for (i, &(l1, _)) in held_locks.iter().enumerate() {
+            for &(l2, line) in &held_locks[i + 1..] {
                 if l1 != l2 {
                     order_edges.push(LockOrderEdge {
                         from_lock: l1.clone(),
                         to_lock: l2.clone(),
                         caller: ctx.caller.clone(),
                         file: ctx.file.clone(),
-                        line: held_locks[j].line,
+                        line,
                         detail: format!(
                             "'{}' acquires '{}' while holding '{}'",
                             ctx.caller, l2, l1
@@ -151,8 +151,7 @@ pub fn check_lock_order_inversion(index: &ProgramIndex, severity: CheckSeverity)
         // Interprocedural: `ctx` holds `l1` and calls `ctx.callee`, which transitively acquires `l2`
         if !held_locks.is_empty() {
             if let Some(callee_locks) = transitive_locks.get(&ctx.callee) {
-                for w in &held_locks {
-                    let l1 = w.lock_identity.as_ref().unwrap();
+                for &(l1, _) in &held_locks {
                     for (l2, acq_fn, _acq_line) in callee_locks {
                         if l1 != l2 {
                             order_edges.push(LockOrderEdge {

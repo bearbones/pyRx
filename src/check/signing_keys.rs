@@ -77,22 +77,25 @@ fn findings<'a>(program: &'a Program<'a>, severity: CheckSeverity) -> Vec<Findin
                     .steps
                     .iter()
                     .map(|value| step(*value, "the default"));
-                let steps = steps.filter(|step| {
-                    let step = (step.file.clone(), step.line, step.column);
-                    step != use_position && step != position
-                });
-                let steps = Vec::from_iter(steps);
                 let report = found.entry(position).or_insert_with(|| Report {
                     owner: fallback.scope.name(),
                     variables: BTreeSet::new(),
                     uses: BTreeMap::new(),
                 });
                 report.variables.insert(fallback.variable);
-                let path = report.uses.entry(use_position);
-                let path = path.or_insert_with(|| vec![given]);
-                // The use stays last. Several variables can lead to it.
-                let last = path.len() - 1;
-                path.splice(last..last, steps);
+                let path = report
+                    .uses
+                    .entry(use_position)
+                    .or_insert_with(|| SigningPath {
+                        steps: Vec::new(),
+                        signing: given,
+                    });
+                let signing = &path.signing;
+                path.steps.extend(steps.filter(|step| {
+                    let at = (&step.file, step.line, step.column);
+                    at != (&signing.file, signing.line, signing.column)
+                        && at != (file, line, column)
+                }));
             }
         }
     }
@@ -109,7 +112,13 @@ struct Report {
     /// Variables that must all be unset for the default to count.
     variables: BTreeSet<String>,
     /// Steps from the default to each place that signs with it, by that place.
-    uses: BTreeMap<(String, u32, u32), Vec<EvidenceStep>>,
+    uses: BTreeMap<(String, u32, u32), SigningPath>,
+}
+
+/// Several variables can lead to one signing step, which always comes last.
+struct SigningPath {
+    steps: Vec<EvidenceStep>,
+    signing: EvidenceStep,
 }
 
 impl Report {
@@ -119,7 +128,11 @@ impl Report {
             variables,
             uses,
         } = self;
-        let first = uses.values().next().unwrap().last().unwrap();
+        #[expect(
+            clippy::unwrap_used,
+            reason = "a report is created only when adding a signing path and paths are never removed"
+        )]
+        let first = &uses.values().next().unwrap().signing;
         let others = match uses.len() - 1 {
             0 => String::new(),
             1 => " and 1 other place".to_string(),
@@ -148,7 +161,9 @@ impl Report {
             None,
         );
         let mut seen = BTreeSet::new();
-        let steps = uses.into_values().flatten();
+        let steps = uses
+            .into_values()
+            .flat_map(|path| path.steps.into_iter().chain([path.signing]));
         finding.evidence = steps
             .filter(|step| {
                 seen.insert((

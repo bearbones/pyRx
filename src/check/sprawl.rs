@@ -369,11 +369,12 @@ pub fn check_dict_contract_mismatch(index: &ProgramIndex, severity: CheckSeverit
                     .parameters
                     .iter()
                     .filter(|p| p.name != "self" && p.name != "cls")
-                    .position(|p| &p.name == param_name);
+                    .position(|p| &p.name == param_name)
+                    .map(|pos| pos.to_string());
                 for edge in index.effective_callers(&consumer.qualified_name) {
                     for (arg_id, passed_keys) in &edge.passed_dict_keys {
-                        let matches_param = arg_id == param_name
-                            || (param_pos.is_some() && arg_id == &param_pos.unwrap().to_string());
+                        let matches_param =
+                            arg_id == param_name || param_pos.as_ref() == Some(arg_id);
                         if matches_param
                             && !passed_keys.is_empty()
                             && !passed_keys.iter().any(|k| k == &access.key)
