@@ -304,6 +304,30 @@ fn patch_gate_keeps_cross_module_causes_and_supports_explicit_line_mode() {
 }
 
 #[test]
+fn patch_impact_follows_runtime_importers_only() {
+    let root = workspace(&[
+        ("shared.py", "VALUE = 2\n"),
+        ("bridge.py", "import shared\n"),
+        ("eager.py", "import bridge\nimport torch\n"),
+        (
+            "types_only.py",
+            "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    import shared\nimport torch\n",
+        ),
+        ("deferred.py", "lazy import shared\nimport torch\n"),
+    ]);
+    let idx = index(root.path());
+    let mut cfg = ResolvedCheckConfig::default();
+    cfg.apply_spec_tokens(["heavy-import-leak"]).unwrap();
+    assert_eq!(run_checks(&idx, &cfg, None, None).findings.len(), 3);
+
+    let patch = "--- a/shared.py\n+++ b/shared.py\n@@ -1 +1 @@\n-VALUE = 1\n+VALUE = 2\n";
+    let report = run_checks(&idx, &cfg, None, Some(patch));
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!(report.findings[0].file, "eager.py");
+    assert_eq!(report.summary.outside_changes, Some(2));
+}
+
+#[test]
 fn framework_adapters_are_narrow_and_can_be_disabled() {
     let idx = index(&fixture("framework"));
     for qname in [
