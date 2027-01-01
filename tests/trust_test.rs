@@ -49,6 +49,48 @@ fn cli(root: &Path, args: &[&str]) -> std::process::Output {
 }
 
 #[test]
+fn environment_reads_keep_the_enclosing_cast() {
+    let root = workspace(&[
+        (
+            "config.py",
+            r#"import os
+timeout = os.getenv("TIMEOUT", "30")
+active = os.environ.get("ACTIVE", "1")
+retries = int(os.environ["RETRIES"])
+port = os.getenv("PORT")
+"#,
+        ),
+        (
+            "settings.py",
+            r#"import os
+timeout = int(os.getenv("TIMEOUT", "30"))
+active = bool(os.environ.get("ACTIVE", "1"))
+retries = int(os.getenv("RETRIES"))
+port = int(normalize(os.getenv("PORT")))
+"#,
+        ),
+        (
+            "other_config.py",
+            "import os\ntimeout = str(os.getenv(\"TIMEOUT\", \"30\"))\n",
+        ),
+    ]);
+    let report = checks(&index(root.path()), "uncentralized-env-access");
+    assert_eq!(report.summary.failed, 0);
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|f| f.file == "settings.py" && f.kind == "inconsistent_env_var")
+    );
+    let conflicts: Vec<_> = report
+        .findings
+        .iter()
+        .map(|f| (f.line, f.entities[0].as_str()))
+        .collect();
+    assert_eq!(conflicts, [(2, "TIMEOUT"), (3, "ACTIVE")]);
+}
+
+#[test]
 fn similarity_is_informational_and_cannot_rewrite_code() {
     let root = workspace(&[
         (

@@ -447,9 +447,10 @@ pub fn check_uncentralized_env_access(
 
         if distinct_defaults.len() > 1 || (distinct_casts.len() > 1 && distinct_mods.len() > 1) {
             let primary = list[0];
+            let primary_cast = primary.cast_type.as_deref().unwrap_or("str");
             for dup in list.iter().skip(1) {
-                if dup.default_value != primary.default_value || dup.cast_type != primary.cast_type
-                {
+                let dup_cast = dup.cast_type.as_deref().unwrap_or("str");
+                if dup.default_value != primary.default_value || dup_cast != primary_cast {
                     findings.push(Finding::new(
                         "uncentralized-env-access",
                         "inconsistent_env_var",
@@ -465,11 +466,11 @@ pub fn check_uncentralized_env_access(
                             dup.file,
                             dup.line,
                             dup.default_value,
-                            dup.cast_type.as_deref().unwrap_or("str"),
+                            dup_cast,
                             primary.file,
                             primary.line,
                             primary.default_value,
-                            primary.cast_type.as_deref().unwrap_or("str"),
+                            primary_cast,
                         ),
                         None,
                     ));
