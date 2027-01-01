@@ -16,8 +16,8 @@ Detects broad `except Exception:`, `except BaseException:`, or bare `except:` ha
 async def swallow_errors(x: str) -> int:
     try:
         return int(x)
-    except Exception:
-        return 0  # Swallows exception without logging or re-raising CancelledError
+    except Exception:  # reported: silently swallows the exception
+        return 0
 ```
 
 ## How to Fix

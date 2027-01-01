@@ -20,12 +20,12 @@ lock_b = threading.Lock()
 
 def path_one() -> None:
     with lock_a:
-        with lock_b:
+        with lock_b:  # reported: path_two takes these locks in reverse order
             pass
 
 def path_two() -> None:
     with lock_b:
-        with lock_a:  # Lock order inversion: lock_b -> lock_a vs lock_a -> lock_b
+        with lock_a:
             pass
 ```
 

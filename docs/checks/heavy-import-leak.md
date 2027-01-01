@@ -10,6 +10,15 @@ Detects lightweight non-test modules that directly or transitively import heavyw
 
 Importing heavyweight packages eagerly at module top level adds hundreds of milliseconds (or seconds) to CLI startup (`--help`, tab-completion, lightweight subcommands) and test collection even when the heavy functionality is never invoked on that execution path.
 
+## Example
+
+```python
+import torch  # reported: loaded even when run_inference is never called
+
+def run_inference(weights_path: str):
+    return torch.load(weights_path).predict()
+```
+
 ## Recommended Fixes
 
 ### 1. Python 3.15 `lazy import` Statement (PEP 810)
