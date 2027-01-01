@@ -1,7 +1,7 @@
 use crate::dict_guards::{Branch, Fact, KeyFlow, Outcome, keeps_keys};
 use crate::model::*;
 use crate::names::Bindings;
-use crate::syntax::{index_lines, index_position, parse_module_parsed};
+use crate::syntax::{clean_source_slice, index_lines, index_position, parse_module_parsed};
 use crate::workspace::{SourceModule, WorkspaceConfig, resolve_relative_import};
 use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::token::{TokenKind, Tokens};
@@ -11,6 +11,7 @@ use ruff_python_ast::{
 };
 use ruff_source_file::LineIndex;
 use ruff_text_size::{Ranged, TextRange, TextSize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use xxhash_rust::xxh3::xxh3_64;
@@ -103,18 +104,17 @@ pub fn index_module_str(
             inline_suppressions,
         );
     }
-    let ast_mod = parsed.into_syntax();
-
     let mut indexer = ModuleAstIndexer::new(
         module_name,
         rel_path,
         is_package_init,
         is_test_module,
         source_text,
+        parsed.tokens(),
         &line_index,
         ws,
     );
-    indexer.visit_module(&ast_mod);
+    indexer.visit_module(parsed.syntax());
 
     ModuleShard {
         module_name: module_name.to_string(),
@@ -251,6 +251,7 @@ struct ModuleAstIndexer<'a> {
     is_package_init: bool,
     is_test_module: bool,
     source: &'a str,
+    tokens: &'a Tokens,
     line_index: &'a LineIndex,
     ws: &'a WorkspaceConfig,
 
@@ -289,6 +290,7 @@ impl<'a> ModuleAstIndexer<'a> {
         is_package_init: bool,
         is_test_module: bool,
         source: &'a str,
+        tokens: &'a Tokens,
         line_index: &'a LineIndex,
         ws: &'a WorkspaceConfig,
     ) -> Self {
@@ -298,6 +300,7 @@ impl<'a> ModuleAstIndexer<'a> {
             is_package_init,
             is_test_module,
             source,
+            tokens,
             line_index,
             ws,
             entities: Vec::new(),
@@ -343,10 +346,8 @@ impl<'a> ModuleAstIndexer<'a> {
         (sl, sc, el, ec, range.start().to_u32(), range.end().to_u32())
     }
 
-    fn slice_range(&self, range: TextRange) -> &str {
-        let start = range.start().to_usize().min(self.source.len());
-        let end = range.end().to_usize().min(self.source.len());
-        &self.source[start..end]
+    fn slice_range(&self, range: TextRange) -> Cow<'a, str> {
+        clean_source_slice(self.source, self.tokens, range)
     }
 
     fn current_scope(&self) -> &ScopeFrame {
@@ -1423,7 +1424,7 @@ impl<'a> ModuleAstIndexer<'a> {
                     if fname.starts_with('_') {
                         continue;
                     }
-                    let ty_str = normalize_type_str(self.slice_range(ann.annotation.range()));
+                    let ty_str = normalize_type_str(&self.slice_range(ann.annotation.range()));
                     let def_str = ann
                         .value
                         .as_ref()

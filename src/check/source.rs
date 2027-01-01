@@ -3,9 +3,11 @@ use crate::graph::ProgramIndex;
 use crate::model::{ModuleShard, ParseOutcome};
 use crate::workspace::is_test_path;
 use rayon::prelude::*;
+use ruff_python_ast::token::Tokens;
 use ruff_python_ast::{ExceptHandler, Expr, Stmt};
 use ruff_source_file::LineIndex;
 use ruff_text_size::Ranged;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::Path;
 use xxhash_rust::xxh3::xxh3_64;
@@ -15,13 +17,14 @@ pub(super) struct Module {
     pub name: String,
     pub body: Vec<Stmt>,
     text: String,
+    tokens: Tokens,
     lines: LineIndex,
 }
 
 impl Module {
-    /// Source text of a node.
-    pub fn text(&self, node: &impl Ranged) -> &str {
-        &self.text[node.range()]
+    /// Normalized source text of a node (invariant to CRLF, blank lines, and comments).
+    pub fn text(&self, node: &impl Ranged) -> Cow<'_, str> {
+        crate::syntax::clean_source_slice(&self.text, &self.tokens, node.range())
     }
 
     /// One-based line and column of a node.
@@ -30,9 +33,9 @@ impl Module {
         crate::syntax::index_position(at).expect("node starts are within the indexed source")
     }
 
-    /// Source text of a node.
-    pub fn text_of(&self, node: &impl Ranged) -> &str {
-        &self.text[node.range()]
+    /// Normalized source text of a node (invariant to CRLF, blank lines, and comments).
+    pub fn text_of(&self, node: &impl Ranged) -> Cow<'_, str> {
+        self.text(node)
     }
 }
 
@@ -88,16 +91,20 @@ impl Sources {
                 if !relevant(&text) {
                     return None;
                 }
-                match crate::syntax::parse_module(&text) {
-                    Ok(parsed) => Some(Ok(Module {
-                        file: shard.file.clone(),
-                        name: shard.module_name.clone(),
-                        body: parsed.body.to_vec(),
-                        lines: LineIndex::from_source_text(&text),
-                        text,
-                    })),
-                    Err(error) => fail(format!("source parse failed: {error}")),
+                let (parsed, error) = crate::syntax::parse_module_parsed(&text);
+                if let Some(error) = error {
+                    return fail(format!("source parse failed: {error}"));
                 }
+                let tokens = parsed.tokens().clone();
+                let syntax = parsed.into_syntax();
+                Some(Ok(Module {
+                    file: shard.file.clone(),
+                    name: shard.module_name.clone(),
+                    body: syntax.body.to_vec(),
+                    lines: LineIndex::from_source_text(&text),
+                    tokens,
+                    text,
+                }))
             })
             .collect();
         let mut sources = Self::default();
