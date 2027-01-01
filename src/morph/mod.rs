@@ -2,7 +2,8 @@ use crate::graph::ProgramIndex;
 use crate::model::*;
 use crate::snapshot::write_file_atomically;
 use crate::syntax::parse_module;
-use ruff_python_ast::{Expr, Stmt};
+use ruff_python_ast::visitor::{Visitor, walk_expr};
+use ruff_python_ast::{Expr, ExprCall, ModModule, Stmt};
 use ruff_text_size::Ranged;
 use serde::{Deserialize, Serialize};
 use similar::TextDiff;
@@ -84,6 +85,7 @@ pub fn run_declarative_rules(
     let mut edits_by_file: BTreeMap<String, Vec<TextEdit>> = BTreeMap::new();
     let mut imports_to_add_by_file: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut source_cache: BTreeMap<String, String> = BTreeMap::new();
+    let mut parsed_cache: BTreeMap<String, ModModule> = BTreeMap::new();
 
     let mut load_file = |rel_file: &str| -> Result<String, String> {
         if let Some(s) = source_cache.get(rel_file) {
@@ -108,6 +110,9 @@ pub fn run_declarative_rules(
     };
 
     for edge in &index.calls {
+        if edge.kind == CallEdgeKind::HigherOrderCallback {
+            continue;
+        }
         for rule in rules {
             if !callee_matches_rule(edge, &rule.match_callee) {
                 continue;
@@ -135,12 +140,42 @@ pub fn run_declarative_rules(
             }
 
             let src = load_file(&edge.file)?;
+            if !parsed_cache.contains_key(&edge.file) {
+                if let Ok(parsed) = parse_module(&src) {
+                    parsed_cache.insert(edge.file.clone(), parsed);
+                }
+            }
             let call_start = edge.byte_start as usize;
             let call_end = (edge.byte_end as usize).min(src.len());
             if call_start >= call_end {
                 continue;
             }
+            let Some(call_ast) = parsed_cache
+                .get(&edge.file)
+                .and_then(|m| find_call_expr_at(m, call_start, call_end))
+            else {
+                continue;
+            };
+            let args_range = call_ast.arguments.range();
+            let open_paren = args_range.start().to_usize();
+            let close_paren = args_range.end().to_usize().saturating_sub(1);
+            if open_paren < call_start
+                || close_paren >= call_end
+                || open_paren > close_paren
+                || src.as_bytes().get(open_paren) != Some(&b'(')
+                || src.as_bytes().get(close_paren) != Some(&b')')
+            {
+                continue;
+            }
             let call_slice = &src[call_start..call_end];
+            let callee_raw_span = &src[call_start..open_paren];
+            let callee_s = callee_raw_span.trim();
+            if callee_s.is_empty() {
+                continue;
+            }
+            let args_s = &src[open_paren + 1..close_paren];
+            let has_args =
+                !call_ast.arguments.args.is_empty() || !call_ast.arguments.keywords.is_empty();
 
             match rule.action.as_str() {
                 "wrap_asyncio_to_thread" => {
@@ -150,11 +185,16 @@ pub fn run_declarative_rules(
                             rule.id, edge.caller
                         ));
                     }
-                    let Some((callee_s, args_s)) = split_call_callee_and_args(call_slice) else {
-                        continue;
-                    };
-                    let wrapped = if args_s.trim().is_empty() {
+                    let bare_gen = call_ast.arguments.args.len() == 1
+                        && call_ast.arguments.keywords.is_empty()
+                        && matches!(
+                            &call_ast.arguments.args[0],
+                            Expr::Generator(g) if !g.parenthesized
+                        );
+                    let wrapped = if !has_args {
                         format!("asyncio.to_thread({callee_s})")
+                    } else if bare_gen {
+                        format!("asyncio.to_thread({callee_s}, ({args_s}))")
                     } else {
                         format!("asyncio.to_thread({callee_s}, {args_s})")
                     };
@@ -192,50 +232,42 @@ pub fn run_declarative_rules(
                             rule.id
                         ));
                     };
-                    if let Some((c_start, c_end, _)) =
-                        find_call_callee_span(&src, call_start, call_end)
-                    {
-                        edits_by_file
+                    let trimmed_len = callee_raw_span.trim_end().len();
+                    let trailing = &callee_raw_span[trimmed_len..];
+                    let c_end = if trailing.contains('\\') || trailing.contains('#') {
+                        open_paren
+                    } else {
+                        call_start + trimmed_len
+                    };
+                    edits_by_file
+                        .entry(edge.file.clone())
+                        .or_default()
+                        .push(TextEdit {
+                            byte_start: call_start,
+                            byte_end: c_end,
+                            replacement: new_callee.clone(),
+                            description: format!(
+                                "[{}] Replace callee '{}' -> '{}'",
+                                rule.id, edge.callee_raw, new_callee
+                            ),
+                        });
+                    if let Some(imp) = &rule.ensure_import {
+                        imports_to_add_by_file
                             .entry(edge.file.clone())
                             .or_default()
-                            .push(TextEdit {
-                                byte_start: c_start,
-                                byte_end: c_end,
-                                replacement: new_callee.clone(),
-                                description: format!(
-                                    "[{}] Replace callee '{}' -> '{}'",
-                                    rule.id, edge.callee_raw, new_callee
-                                ),
-                            });
-                        if let Some(imp) = &rule.ensure_import {
-                            imports_to_add_by_file
-                                .entry(edge.file.clone())
-                                .or_default()
-                                .insert(imp.clone());
-                        }
+                            .insert(imp.clone());
                     }
                 }
                 "wrap_arguments_in_constructor" => {
-                    let new_callee = rule
-                        .replacement_callee
-                        .as_deref()
-                        .unwrap_or(&edge.callee_raw);
+                    let new_callee = rule.replacement_callee.as_deref().unwrap_or(callee_s);
                     let Some(wrapper_cls) = &rule.wrapper_class else {
                         return Err(format!(
                             "Rule '{}' with action 'wrap_arguments_in_constructor' requires 'wrapper_class'",
                             rule.id
                         ));
                     };
-                    let Some((_callee_s, args_s)) = split_call_callee_and_args(call_slice) else {
-                        continue;
-                    };
                     let unpack = rule.unpack_dict_arg.unwrap_or(false);
-                    let trimmed_args = args_s.trim();
-                    let inner_args = if unpack && !trimmed_args.starts_with("**") {
-                        format!("**{trimmed_args}")
-                    } else {
-                        trimmed_args.to_string()
-                    };
+                    let inner_args = format_constructor_inner_args(&src, call_ast, args_s, unpack);
                     let replacement = format!("{new_callee}({wrapper_cls}({inner_args}))");
                     edits_by_file
                         .entry(edge.file.clone())
@@ -263,12 +295,7 @@ pub fn run_declarative_rules(
                             rule.id
                         ));
                     };
-                    let (callee_s, args_s) =
-                        split_call_callee_and_args(call_slice).unwrap_or((call_slice, ""));
-                    let replacement = tmpl
-                        .replace("{call}", call_slice)
-                        .replace("{callee}", callee_s)
-                        .replace("{args}", args_s);
+                    let replacement = expand_morph_template(tmpl, call_slice, callee_s, args_s);
                     edits_by_file
                         .entry(edge.file.clone())
                         .or_default()
@@ -300,15 +327,20 @@ pub fn run_declarative_rules(
 
     for (file, stmts) in imports_to_add_by_file {
         let src = load_file(&file)?;
+        if !parsed_cache.contains_key(&file) {
+            if let Ok(parsed) = parse_module(&src) {
+                parsed_cache.insert(file.clone(), parsed);
+            }
+        }
+        let parsed = parsed_cache.get(&file);
         let mut needed = Vec::new();
         for st in stmts {
-            if !has_top_level_import(&src, &st) {
+            if !has_top_level_import(&src, parsed, &st) {
                 needed.push(st);
             }
         }
         if !needed.is_empty() {
-            let insert_offset = find_import_insertion_offset(&src);
-            let block = needed.join("\n") + "\n";
+            let (insert_offset, block) = plan_import_insertion(&src, parsed, &needed);
             edits_by_file.entry(file).or_default().push(TextEdit {
                 byte_start: insert_offset,
                 byte_end: insert_offset,
@@ -352,35 +384,103 @@ fn compute_entities_reachable_from_async(index: &ProgramIndex) -> BTreeSet<Strin
     reachable
 }
 
-fn find_call_callee_span(
-    source: &str,
-    call_start: usize,
-    call_end: usize,
-) -> Option<(usize, usize, &str)> {
-    let end = call_end.min(source.len());
-    if call_start >= end {
-        return None;
+fn find_call_expr_at(module: &ModModule, byte_start: usize, byte_end: usize) -> Option<&ExprCall> {
+    struct CallFinder<'a> {
+        start: usize,
+        end: usize,
+        found: Option<&'a ExprCall>,
     }
-    let slice = &source[call_start..end];
-    let paren_rel = slice.find('(')?;
-    let callee_end = call_start + paren_rel;
-    let callee_text = source[call_start..callee_end].trim();
-    Some((call_start, callee_end, callee_text))
+    impl<'a> Visitor<'a> for CallFinder<'a> {
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            if self.found.is_some() {
+                return;
+            }
+            if let Expr::Call(call) = expr {
+                if call.range().start().to_usize() == self.start
+                    && call.range().end().to_usize() == self.end
+                {
+                    self.found = Some(call);
+                    return;
+                }
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut finder = CallFinder {
+        start: byte_start,
+        end: byte_end,
+        found: None,
+    };
+    finder.visit_body(&module.body);
+    finder.found
 }
 
-fn split_call_callee_and_args(call_slice: &str) -> Option<(&str, &str)> {
-    let open_paren = call_slice.find('(')?;
-    let close_paren = call_slice.rfind(')')?;
-    if open_paren >= close_paren {
-        return None;
+fn format_constructor_inner_args(
+    src: &str,
+    call_ast: &ExprCall,
+    args_s: &str,
+    unpack: bool,
+) -> String {
+    if call_ast.arguments.args.is_empty() && call_ast.arguments.keywords.is_empty() {
+        return String::new();
     }
-    let callee = call_slice[..open_paren].trim();
-    let args = &call_slice[open_paren + 1..close_paren];
-    Some((callee, args))
+    if unpack
+        && call_ast.arguments.args.len() == 1
+        && call_ast.arguments.keywords.is_empty()
+        && !call_ast.arguments.args[0].is_starred_expr()
+    {
+        let arg0 = &call_ast.arguments.args[0];
+        let a_start = arg0.range().start().to_usize();
+        let a_end = arg0.range().end().to_usize();
+        let arg0_s = &src[a_start..a_end];
+        let needs_parens = !matches!(
+            arg0,
+            Expr::Name(_) | Expr::Attribute(_) | Expr::Subscript(_) | Expr::Call(_) | Expr::Dict(_)
+        );
+        let unpacked = if needs_parens {
+            format!("**({arg0_s})")
+        } else {
+            format!("**{arg0_s}")
+        };
+        if args_s.contains('#') {
+            let inner_base = call_ast.arguments.range().start().to_usize() + 1;
+            let rel_start = a_start - inner_base;
+            let rel_end = a_end - inner_base;
+            return format!("{}{unpacked}{}", &args_s[..rel_start], &args_s[rel_end..]);
+        }
+        return unpacked;
+    }
+    if args_s.contains('#') {
+        args_s.to_string()
+    } else {
+        args_s.trim().to_string()
+    }
 }
 
-fn has_top_level_import(source: &str, statement: &str) -> bool {
-    parse_module(source).is_ok_and(|module| {
+fn expand_morph_template(tmpl: &str, call_slice: &str, callee_s: &str, args_s: &str) -> String {
+    let mut out = String::with_capacity(tmpl.len() + call_slice.len());
+    let mut rest = tmpl;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("{call}") {
+            out.push_str(call_slice);
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("{callee}") {
+            out.push_str(callee_s);
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("{args}") {
+            out.push_str(args_s);
+            rest = after;
+        } else {
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+    out
+}
+
+fn has_top_level_import(source: &str, module: Option<&ModModule>, statement: &str) -> bool {
+    module.is_some_and(|module| {
         module.body.iter().any(|stmt| {
             matches!(stmt, Stmt::Import(_) | Stmt::ImportFrom(_))
                 && source[stmt.range().start().to_usize()..stmt.range().end().to_usize()].trim()
@@ -389,27 +489,40 @@ fn has_top_level_import(source: &str, statement: &str) -> bool {
     })
 }
 
-/// Finds the byte offset at the top of a Python module right after any shebang, encoding comment,
-/// module docstring, or `from __future__ import ...` statements.
-fn find_import_insertion_offset(source: &str) -> usize {
-    if let Ok(module) = parse_module(source) {
-        let mut insert_after = 0usize;
-        for line in source.split_inclusive('\n').take(2) {
-            if line.starts_with("#!")
-                || (line.trim_start().starts_with('#')
-                    && (line.contains("coding:") || line.contains("coding=")))
-            {
-                insert_after += line.len();
-            } else {
-                break;
-            }
+/// Plans the byte offset and formatted import block at the top of a Python module right after any
+/// UTF-8 BOM, shebang, encoding comment, module docstring, or `from __future__ import ...` statements.
+fn plan_import_insertion(
+    source: &str,
+    module: Option<&ModModule>,
+    needed: &[String],
+) -> (usize, String) {
+    let bom_len = if source.starts_with('\u{feff}') {
+        '\u{feff}'.len_utf8()
+    } else {
+        0
+    };
+    let mut insert_after = bom_len;
+    for line in source[bom_len..].split_inclusive('\n').take(2) {
+        if line.starts_with("#!")
+            || (line.trim_start().starts_with('#')
+                && (line.contains("coding:") || line.contains("coding=")))
+        {
+            insert_after += line.len();
+        } else {
+            break;
         }
+    }
+    if let Some(module) = module {
+        let mut last_preamble_end = None;
+        let mut first_rest_start = None;
         for (idx, stmt) in module.body.iter().enumerate() {
             // Skip leading module docstring
             if idx == 0 {
                 if let Stmt::Expr(e) = stmt {
                     if matches!(&*e.value, Expr::StringLiteral(_)) {
-                        insert_after = advance_past_line_end(source, stmt.range().end().to_usize());
+                        let end = stmt.range().end().to_usize();
+                        last_preamble_end = Some(end);
+                        insert_after = advance_past_line_end(source, end);
                         continue;
                     }
                 }
@@ -417,15 +530,38 @@ fn find_import_insertion_offset(source: &str) -> usize {
             // Skip `from __future__ import ...`
             if let Stmt::ImportFrom(imp) = stmt {
                 if imp.module.as_ref().map(|m| m.id.as_str()) == Some("__future__") {
-                    insert_after = advance_past_line_end(source, stmt.range().end().to_usize());
+                    let end = stmt.range().end().to_usize();
+                    last_preamble_end = Some(end);
+                    insert_after = advance_past_line_end(source, end);
                     continue;
                 }
             }
+            first_rest_start = Some(stmt.range().start().to_usize());
             break;
         }
-        return insert_after;
+        if let (Some(p_end), Some(r_start)) = (last_preamble_end, first_rest_start) {
+            if p_end <= r_start
+                && shares_semicolon_logical_line(&source[p_end..r_start])
+                && needed.iter().all(|s| !s.contains(['\n', '\r']))
+            {
+                return (r_start, format!("{}; ", needed.join("; ")));
+            }
+        }
     }
-    0
+    let mut block = needed.join("\n") + "\n";
+    if insert_after > bom_len && !source[..insert_after].ends_with(['\n', '\r']) {
+        block.insert(0, '\n');
+    }
+    (insert_after, block)
+}
+
+fn shares_semicolon_logical_line(gap: &str) -> bool {
+    gap.contains(';')
+        && !gap
+            .replace("\\\r\n", "")
+            .replace("\\\n", "")
+            .replace("\\\r", "")
+            .contains(['\n', '\r'])
 }
 
 fn advance_past_line_end(source: &str, mut offset: usize) -> usize {
