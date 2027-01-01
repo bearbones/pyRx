@@ -195,6 +195,23 @@ fn deep_recursive_paths_are_analyzed_but_compactly_displayed() {
 }
 
 #[test]
+fn sarif_code_flow_points_to_each_call_site_across_modules() {
+    let report = checks(&index(&fixture("async_service")), "blocking-in-async");
+    let sarif: serde_json::Value =
+        serde_json::from_str(&pyrx::check::render_sarif_report(&report)).unwrap();
+    let sites = sarif["runs"][0]["results"][0]["codeFlows"][0]["threadFlows"][0]["locations"]
+        .as_array()
+        .unwrap();
+    assert_eq!(sites.len(), 2);
+    for (site, (file, column)) in sites.iter().zip([("api.py", 12), ("worker.py", 5)]) {
+        let location = &site["location"]["physicalLocation"];
+        assert_eq!(location["artifactLocation"]["uri"], file);
+        assert_eq!(location["region"]["startLine"], 4);
+        assert_eq!(location["region"]["startColumn"], column);
+    }
+}
+
+#[test]
 fn exception_paths_reach_every_boundary_and_respect_catches() {
     let root = workspace(&[
         (
