@@ -7,9 +7,10 @@
 
 ## What It Detects
 
-Detects parameters on internal functions and methods (functions with $\ge 2$ call sites across the repository that are not entry points or polymorphic overrides) where either:
-1. The parameter is never read in the function body (`unread_Parameters`), or
-2. Every call site across the entire codebase passes the exact same constant literal (`True`, `False`, `None`, numeric, or string literal) for that parameter.
+Checks function and method parameters, including those of entry points.
+
+1. `unread_parameter` reports a parameter the body never reads, even with no known call sites.
+2. `constant_parameter_across_callers` reports a parameter the body reads when at least two call sites are known and all pass the same constant literal (`True`, `False`, `None`, numeric, or string literal).
 
 ## Backwards Compatibility & Interface Contracts (`_param` Convention)
 
@@ -18,7 +19,7 @@ Sometimes a parameter is intentionally unused in the function body because it mu
 - Callback or hook signatures (`def on_event(event, _context):`), or
 - Structural interface / duck-typing contracts.
 
-In Python, prefixing the parameter name with a leading underscore (`_param`) signals to both human readers and `pyRx` that the parameter is intentionally unused—analogous to commenting out the parameter name (`Type /*param*/`) or marking it `[[maybe_unused]]` in C++. Parameters prefixed with `_` (or `unused_*`) are never flagged by `unused-parameter`.
+In Python, prefixing the parameter name with a leading underscore (`_param`) signals to both human readers and `pyRx` that the parameter is intentionally unused—analogous to commenting out the parameter name (`Type /*param*/`) or marking it `[[maybe_unused]]` in C++. The check skips `_unused_arg` but still checks `unused_arg`.
 
 ## Example
 
@@ -53,7 +54,9 @@ def compute_bonus(amount: int, _legacy_flag: bool = False) -> int:
 
 ## Built-In Exemptions
 
-By default, `unused-parameter` automatically exempts signatures that are fixed by external protocols or interfaces:
+The check skips `self`, `cls`, `*args` and `**kwargs`. The following signatures are also exempt by default.
+
+- Overriding methods and the methods they override,
 - Python data-model dunder methods (`__exit__(self, exc_type, exc_val, exc_tb)`, `__getitem__`, etc.), unless `unused-parameter.check_dunders = true` is set,
 - Methods on `typing.Protocol` or `abc.ABC` classes, or methods decorated with `@abstractmethod` or `@overload`,
 - Abstract/stub function bodies consisting solely of `...`, `pass`, `raise NotImplementedError(...)`, or a docstring followed by those, and
