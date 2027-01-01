@@ -411,6 +411,29 @@ fn declarative_rewrites_refuse_stale_sources_and_invalid_output_before_writing()
 }
 
 #[test]
+fn fail_on_error_reports_warnings_but_only_fails_on_errors() {
+    let root = workspace(&[(
+        "app.py",
+        "import torch\nimport time\nasync def serve():\n    time.sleep(1)\n",
+    )]);
+    for (check, severity, exit) in [
+        ("heavy-import-leak", "warning", 0),
+        ("blocking-in-async", "error", 1),
+    ] {
+        let result = cli(
+            root.path(),
+            &["check", "--checks", check, "--fail-on", "error"],
+        );
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            stdout.contains(&format!("{severity}: [{check}]")),
+            "{stdout}"
+        );
+        assert_eq!(result.status.code(), Some(exit), "{check}");
+    }
+}
+
+#[test]
 fn default_note_threshold_can_be_explicitly_overridden() {
     let root = workspace(&[("a.py", "def unused(x):\n    return 1\n")]);
     let report = checks(&index(root.path()), "unused-parameter");
