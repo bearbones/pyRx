@@ -27,7 +27,7 @@ impl Module {
     /// One-based line and column of a node.
     pub fn position(&self, node: &impl Ranged) -> (u32, u32) {
         let at = self.lines.line_column(node.start(), &self.text);
-        (at.line.get() as u32, at.column.get() as u32)
+        crate::syntax::index_position(at).expect("node starts are within the indexed source")
     }
 
     /// Source text of a node.

@@ -39,6 +39,7 @@ similar = "2.6"
 tempfile = "3.14"
 
 [lints.clippy]
+cast_possible_truncation = "warn"
 cast_sign_loss = "warn"
 collapsible_if = "allow"
 needless_pass_by_value = "warn"

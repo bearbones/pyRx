@@ -196,7 +196,7 @@ fn visible_collections_are_judged_by_their_values() {
         let source = format!(
             "def build(user, data):\n    {setup}\n    return '&'.join(f'{{k}}={{v}}' for k, v in {iterated})\n"
         );
-        let end = source.lines().count() as u32;
+        let end = u32::try_from(source.lines().count()).unwrap();
         let found = reported(&source);
         assert!(found.is_empty() || found == [end]);
         !found.is_empty()
