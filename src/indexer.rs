@@ -66,9 +66,8 @@ pub fn index_module_str(
 ) -> ModuleShard {
     let line_index = LineIndex::from_source_text(source_text);
     let inline_suppressions = extract_inline_suppressions(source_text);
-    let (sanitized_cow, lazy_import_lines) = preprocess_pep810_lazy_imports(source_text);
 
-    let parsed = parse_module(&sanitized_cow);
+    let parsed = parse_module(source_text);
     let (ast_mod, outcome, error_detail) = match parsed {
         Ok(module) => (module, ParseOutcome::Indexed, None),
         Err(err) => {
@@ -103,7 +102,6 @@ pub fn index_module_str(
         source_text,
         &line_index,
         ws,
-        lazy_import_lines,
     );
     indexer.visit_module(&ast_mod);
 
@@ -127,49 +125,6 @@ pub fn index_module_str(
         channels: Vec::new(),
         function_returns: BTreeMap::new(),
     }
-}
-
-/// Detects Python 3.15 (PEP 810) `lazy import ...` and `lazy from ... import ...` statements,
-/// removing the 5-byte `lazy ` prefix while padding 5 spaces at the end of the line so
-/// indentation, line numbers, and subsequent line byte offsets remain identical.
-pub(crate) fn preprocess_pep810_lazy_imports(
-    source: &str,
-) -> (std::borrow::Cow<'_, str>, BTreeSet<u32>) {
-    let mut lazy_lines = BTreeSet::new();
-    for (idx, line) in source.lines().enumerate() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("lazy import ") || trimmed.starts_with("lazy from ") {
-            lazy_lines.insert((idx + 1) as u32);
-        }
-    }
-    if lazy_lines.is_empty() {
-        return (std::borrow::Cow::Borrowed(source), lazy_lines);
-    }
-    let mut bytes = source.as_bytes().to_vec();
-    let mut cur_line = 1u32;
-    let mut line_start = 0usize;
-    for i in 0..bytes.len() {
-        if i == line_start && lazy_lines.contains(&cur_line) {
-            let mut j = i;
-            while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
-                j += 1;
-            }
-            let mut line_end = j;
-            while line_end < bytes.len() && bytes[line_end] != b'\n' && bytes[line_end] != b'\r' {
-                line_end += 1;
-            }
-            if j + 5 <= line_end && &bytes[j..j + 5] == b"lazy " {
-                bytes.copy_within(j + 5..line_end, j);
-                bytes[line_end - 5..line_end].copy_from_slice(b"     ");
-            }
-        }
-        if bytes[i] == b'\n' {
-            cur_line += 1;
-            line_start = i + 1;
-        }
-    }
-    let replaced = String::from_utf8(bytes).unwrap_or_else(|_| source.to_string());
-    (std::borrow::Cow::Owned(replaced), lazy_lines)
 }
 
 fn expand_suppression_check_aliases(raw: &str) -> Vec<String> {
@@ -260,7 +215,6 @@ struct ModuleAstIndexer<'a> {
     source: &'a str,
     line_index: &'a LineIndex,
     ws: &'a WorkspaceConfig,
-    lazy_import_lines: BTreeSet<u32>,
 
     entities: Vec<EntityNode>,
     calls: Vec<CallEdge>,
@@ -299,7 +253,6 @@ impl<'a> ModuleAstIndexer<'a> {
         source: &'a str,
         line_index: &'a LineIndex,
         ws: &'a WorkspaceConfig,
-        lazy_import_lines: BTreeSet<u32>,
     ) -> Self {
         Self {
             module_name,
@@ -309,7 +262,6 @@ impl<'a> ModuleAstIndexer<'a> {
             source,
             line_index,
             ws,
-            lazy_import_lines,
             entities: Vec::new(),
             calls: Vec::new(),
             contexts: Vec::new(),
@@ -575,8 +527,7 @@ impl<'a> ModuleAstIndexer<'a> {
             Stmt::Import(imp) => {
                 let (line, col, _, _, bs, be) = self.span_info(imp.range);
                 let is_tc = self.in_type_checking();
-                let is_lazy =
-                    self.current_scope().is_function_like || self.lazy_import_lines.contains(&line);
+                let is_lazy = self.current_scope().is_function_like || imp.is_lazy;
                 let enclosing = self.current_scope().qualified_name.clone();
                 for alias in &imp.names {
                     let target = alias.name.id.to_string();
@@ -613,8 +564,7 @@ impl<'a> ModuleAstIndexer<'a> {
             Stmt::ImportFrom(imp) => {
                 let (line, col, _, _, bs, be) = self.span_info(imp.range);
                 let is_tc = self.in_type_checking();
-                let is_lazy =
-                    self.current_scope().is_function_like || self.lazy_import_lines.contains(&line);
+                let is_lazy = self.current_scope().is_function_like || imp.is_lazy;
                 let enclosing = self.current_scope().qualified_name.clone();
                 let mod_suffix = imp.module.as_ref().map(|m| m.id.as_str());
                 let resolved_mod = if imp.level > 0 {
