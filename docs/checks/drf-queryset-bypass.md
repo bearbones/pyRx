@@ -21,6 +21,11 @@ The identifier must come from the URL, `request.data` or the query parameters.
 ## Example
 
 ```python
+from rest_framework import viewsets
+from rest_framework.decorators import action
+from rest_framework.response import Response
+from models import Invoice
+
 class InvoiceViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         return Invoice.objects.filter(owner=self.request.user)

@@ -23,6 +23,8 @@ class Policy:
         return package in await self.load_names()
 
 # installer.py
+from policy import Policy
+
 class Installer(Policy):
     async def install(self, package: str) -> None:
         if not self.allows(package):  # never true

@@ -22,6 +22,10 @@ File operations are `open`, `aiofiles.open`, the functions of `os` and `shutil` 
 ## Example
 
 ```python
+from fastapi import FastAPI, HTTPException, UploadFile
+
+app = FastAPI()
+
 @app.post("/files")
 async def upload(file: UploadFile):
     target = UPLOADS / file.filename
