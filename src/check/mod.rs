@@ -873,12 +873,12 @@ fn parse_severity_str(s: &str) -> Result<CheckSeverity, String> {
 }
 
 fn discover_check_config_file(start: &Path) -> Option<PathBuf> {
-    let init = if start.is_file() {
-        start.parent()?
-    } else {
-        start
+    let dir_path = match start.parent() {
+        Some(parent) if start.is_file() => Path::new(".").join(parent),
+        _ => start.to_path_buf(),
     };
-    let mut cur: Option<&Path> = Some(init);
+    let init = fs::canonicalize(&dir_path).unwrap_or(dir_path);
+    let mut cur: Option<&Path> = Some(&init);
     while let Some(dir) = cur {
         for name in [
             ".pyrx.toml",

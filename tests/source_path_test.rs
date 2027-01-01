@@ -189,3 +189,32 @@ fn skills_outside_the_selected_directories_are_ignored() {
     let expected = ["plain.scripts.run.<module>", "plain.scripts.run.main"];
     assert_eq!(config.entry_points, expected);
 }
+
+#[test]
+fn bare_file_name_finds_the_check_config_of_a_parent_directory() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let root = root.path();
+    write(
+        root,
+        &[
+            (".git/HEAD", "ref: refs/heads/main\n"),
+            (".pyrx.toml", "disable = ['broad-catch-swallow']\n"),
+            (
+                "pkg/mod.py",
+                "def run():\n    try:\n        return 2\n    except Exception:\n        return 0\n",
+            ),
+        ],
+    );
+    for (directory, source) in [
+        (root.to_path_buf(), "pkg/mod.py"),
+        (root.join("pkg"), "mod.py"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_pyrx"))
+            .args(["check", "--no-cache", "--format", "json", source])
+            .current_dir(directory)
+            .output()
+            .unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["findings"].as_array().unwrap().len(), 0, "{source}");
+    }
+}
