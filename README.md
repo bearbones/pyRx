@@ -41,7 +41,7 @@ pyrx megascope info --index .pyrx/index.pyrx --pretty
 pyrx megascope diff --before old.pyrx --after new.pyrx --impact --pretty
 ```
 
-#### 16 Query Tools (`--format json|ndjson|tsv`)
+#### 20 Query Tools (`--format json|ndjson|tsv`)
 | Tool | Description |
 | :--- | :--- |
 | `get-callers` | Direct and MRO/Protocol polymorphic callers of a symbol |
@@ -54,6 +54,10 @@ pyrx megascope diff --before old.pyrx --after new.pyrx --impact --pretty
 | `query-nearest-catches` | Nearest enclosing `try`/`except` handlers along reverse caller chains |
 | `query-async-hazards` | Paths from `async def` coroutines to synchronous blocking calls or `threading.Lock` |
 | `query-context-managers` | Active `with`/`async with` scopes and interprocedural lock acquisition order |
+| `query-guards` | Conditional guards enclosing call sites |
+| `list-channels` | Indexed producer/consumer channels, queues, and buses |
+| `query-channel` | Producers and consumers of a named channel |
+| `query-channels-for-function` | Channels a function sends to or receives from |
 | `analyze-dead-code` | Whole-program reachability analysis (including mutually-recursive dead subgraphs) |
 | `analyze-change-impact` | Reverse-BFS blast radius from modified symbols, files, or unified diffs |
 | `search-functions` | Search indexed Python entities by substring or glob pattern |
