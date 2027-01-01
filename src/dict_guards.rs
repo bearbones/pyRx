@@ -192,9 +192,13 @@ impl KeyFlow {
         }
     }
 
-    /// Ends an operand that runs conditionally. Names it bound stay bound.
-    pub(crate) fn leave_operand(&mut self, branch: Branch) {
-        self.facts.truncate(branch.facts);
+    /// Only facts are temporary in a conditional operand. Names it binds stay bound.
+    pub(crate) fn enter_operand(&self) -> usize {
+        self.facts.len()
+    }
+
+    pub(crate) fn leave_operand(&mut self, saved_len: usize) {
+        self.facts.truncate(saved_len);
     }
 
     /// Continues from whichever of `outcomes` was reached.

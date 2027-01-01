@@ -122,7 +122,10 @@ def overloaded_name() -> int:
 }
 
 fn make_args(v: Value) -> Map<String, Value> {
-    v.as_object().unwrap().clone()
+    let Value::Object(args) = v else {
+        panic!("expected a JSON object for query arguments");
+    };
+    args
 }
 
 #[test]
