@@ -22,12 +22,15 @@ def risky_parse(text: str) -> dict:
     return {"status": "ok"}
 
 # pkg/main.py
+import sys
+
+import click
 from pkg.alpha import risky_parse
 
-def main() -> int:
-    # Uncaught ValueError from risky_parse escapes entry point 'pkg.main.main'
-    risky_parse("x")
-    return 0
+@click.command()  # Uncaught ValueError escapes this entry point
+@click.argument("text")
+def main(text: str) -> None:
+    risky_parse(text)
 ```
 
 ## How to Fix
@@ -35,13 +38,13 @@ def main() -> int:
 Handle expected domain or validation errors at your CLI/RPC entry boundary and convert them into structured error responses or exit codes, or catch them around the specific call site:
 
 ```python
-def main() -> int:
+@click.command()
+@click.argument("text")
+def main(text: str) -> None:
     try:
-        risky_parse("x")
+        risky_parse(text)
     except ValueError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
-    return 0
+        sys.exit(f"error: {exc}")
 ```
 
 ## Per-Check Options

@@ -8,6 +8,8 @@
 
 Detects functions, methods, classes, and mutually-referencing helper subgraphs that are unreachable from any entry point or public package export across the entire repository.
 
+If the index has no entry points or public exports, the check reports nothing.
+
 Unlike single-file linters that only see unused local imports or private functions, `pyRx` builds the whole-program call and MRO/Protocol override graph. Two dead functions `dead_cycle_a()` and `dead_cycle_b()` that call each other—or an internal helper imported into another file whose caller was deleted—are accurately identified as unreachable.
 
 ## How Entry Points and Public Exports Are Recognized
@@ -32,6 +34,8 @@ Unlike single-file linters that only see unused local imports or private functio
 
 ```python
 # pkg/internal.py
+__all__ = ["used_helper"]
+
 def used_helper() -> int:
     return 42
 
