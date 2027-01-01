@@ -238,10 +238,11 @@ impl Value {
         Some(match self {
             Self::Empty => identity("empty", &[]),
             Self::Text(id) => identity("text", &[id]),
-            Self::Int(value) => identity("int", &[value as u64]),
+            // Identity hashes the full bit pattern, including the sign bit.
+            Self::Int(value) => identity("int", &[value.cast_unsigned()]),
             Self::Bool(value) => identity("bool", &[u64::from(value)]),
             Self::None => identity("none", &[]),
-            Self::Tail { len, id } => identity("tail", &[len as u64, id]),
+            Self::Tail { len, id } => identity("tail", &[len.cast_unsigned(), id]),
             Self::NoItems => identity("no items", &[]),
             Self::OneEmptyItem => identity("one empty item", &[]),
             // Joining a list yields the same text whether or not it has empty items.
@@ -1048,7 +1049,7 @@ impl Loop {
         self.state
             .before_end
             .insert(stream.to_string(), before_end - len);
-        let id = identity(stream, &[before_end as u64]);
+        let id = identity(stream, &[before_end.cast_unsigned()]);
         Ok(Value::Tail { len, id })
     }
 
