@@ -130,20 +130,11 @@ fn print_megascope_help() {
            diff        Semantic diff and change-impact analysis between two .pyrx snapshots\n  \
            batch       Process NDJSON tool queries over stdin\n  \
            tools       List all available megascope query verbs\n\n\
-         QUERY VERBS:\n  \
-           get-callers              Find callers of a function, method, or class\n  \
-           get-callees              Find callees of a function, method, or module\n  \
-           get-call-paths           Find interprocedural call chains\n  \
-           get-call-hierarchy       Inspect MRO/Protocol hierarchy or caller/callee tree\n  \
-           get-import-graph         Query cross-module import edges\n  \
-           get-import-chains        Find transitive import chains (why A imports B)\n  \
-           query-throw-propagation  Trace interprocedural exception propagation\n  \
-           query-nearest-catches    Find nearest enclosing try/except handlers\n  \
-           query-async-hazards      Find paths from async def to blocking calls\n  \
-           query-context-managers   Query active with/async with locks and resources\n  \
-           analyze-dead-code        Entry-point reachability across modules & functions\n  \
-           analyze-change-impact    Transitive impact of a git diff, file, or symbol"
+         QUERY VERBS:"
     );
+    for tool in REGISTERED_TOOLS {
+        println!("  {:<28} {}", tool.cli_name, tool.description);
+    }
 }
 
 fn run_megascope_index(args: &[String]) -> ExitCode {
