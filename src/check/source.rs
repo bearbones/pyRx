@@ -84,12 +84,10 @@ impl Sources {
                 if xxh3_64(&bytes) != shard.fingerprint {
                     return fail("source differs from index; reindex before checking".into());
                 }
-                let text = String::from_utf8_lossy(&bytes);
+                let text = String::from_utf8_lossy(&bytes).into_owned();
                 if !relevant(&text) {
                     return None;
                 }
-                let (text, _) = crate::indexer::preprocess_pep810_lazy_imports(&text);
-                let text = text.into_owned();
                 match crate::syntax::parse_module(&text) {
                     Ok(parsed) => Some(Ok(Module {
                         file: shard.file.clone(),

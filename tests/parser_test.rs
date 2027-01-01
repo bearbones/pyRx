@@ -60,3 +60,61 @@ fn accepted_identifiers_do_not_hide_other_errors() {
         assert_eq!(outcome(source), ParseOutcome::Failed, "{source}");
     }
 }
+
+#[test]
+fn pep810_lazy_imports_preserve_utf8_spans_semicolons_and_multiline_strings() {
+    // 1. Non-ASCII module identifier and semicolon + UTF-8 call on the same line
+    let src1 =
+        "lazy import αβγ\nlazy import os; f('🔥')\nlazy from os import path; g('café', '🔥')\n";
+    let idx1 = index(src1);
+    assert_eq!(idx1.meta.modules[0].outcome, ParseOutcome::Indexed);
+    for target in ["αβγ", "os"] {
+        assert!(
+            idx1.imports
+                .iter()
+                .any(|imp| imp.target_module == target && imp.is_lazy),
+            "expected lazy import for {target}"
+        );
+    }
+    for (callee, expected_slice) in [("f", "f('🔥')"), ("g", "g('café', '🔥')")] {
+        let edge = idx1
+            .calls
+            .iter()
+            .find(|e| e.callee_raw == callee)
+            .unwrap_or_else(|| panic!("missing call {callee}"));
+        assert_eq!(
+            &src1[edge.byte_start as usize..edge.byte_end as usize],
+            expected_slice
+        );
+    }
+
+    // 2. Mixed lazy and eager imports sharing a semicolon line
+    let src2 = "lazy import torch; import tensorflow\nx = 1; lazy import pandas\n";
+    let idx2 = index(src2);
+    assert_eq!(idx2.meta.modules[0].outcome, ParseOutcome::Indexed);
+    let is_lazy_for = |m: &str| {
+        idx2.imports
+            .iter()
+            .find(|i| i.target_module == m)
+            .unwrap()
+            .is_lazy
+    };
+    assert!(is_lazy_for("torch"));
+    assert!(!is_lazy_for("tensorflow"));
+    assert!(is_lazy_for("pandas"));
+
+    // 3. Multiline string literal containing a line starting with `lazy import ` + UTF-8 call
+    let src3 = "def f(v):\n    return v\ns = \"\"\"\nlazy import torch\"\"\" + f('🔥')\n";
+    let idx3 = index(src3);
+    assert_eq!(idx3.meta.modules[0].outcome, ParseOutcome::Indexed);
+    assert!(
+        idx3.imports.is_empty(),
+        "multiline string content must not be indexed as an import: {:?}",
+        idx3.imports
+    );
+    let edge = idx3.calls.iter().find(|e| e.callee_raw == "f").unwrap();
+    assert_eq!(
+        &src3[edge.byte_start as usize..edge.byte_end as usize],
+        "f('🔥')"
+    );
+}
