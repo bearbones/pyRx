@@ -1,6 +1,6 @@
 //! The one entry point for parsing Python source.
 use ruff_python_ast::{ModModule, PySourceType};
-use ruff_python_parser::{ParseError, ParseErrorType, parse_unchecked_source};
+use ruff_python_parser::{ParseError, ParseErrorType, Parsed, parse_unchecked_source};
 
 /// Parses a module, accepting `match` as an identifier after a semicolon.
 ///
@@ -14,12 +14,20 @@ use ruff_python_parser::{ParseError, ParseErrorType, parse_unchecked_source};
 /// parsed again with an ordinary name of the same length in those places, which
 /// reports what the first parse hid and rejects real `match` statements.
 pub(crate) fn parse_module(source: &str) -> Result<ModModule, ParseError> {
+    let (parsed, error) = parse_module_parsed(source);
+    match error {
+        Some(error) => Err(error),
+        None => Ok(parsed.into_syntax()),
+    }
+}
+
+pub(crate) fn parse_module_parsed(source: &str) -> (Parsed<ModModule>, Option<ParseError>) {
     const KEYWORD: &str = "match";
     const ORDINARY_NAME: &str = "matc_";
 
     let parsed = parse_unchecked_source(source, PySourceType::Python);
     let Some(first_error) = parsed.errors().first().cloned() else {
-        return Ok(parsed.into_syntax());
+        return (parsed, None);
     };
     let mut renamed = source.to_string();
     let mut found = false;
@@ -33,13 +41,11 @@ pub(crate) fn parse_module(source: &str) -> Result<ModModule, ParseError> {
         }
     }
     if !found {
-        return Err(first_error);
+        return (parsed, Some(first_error));
     }
-    match parse_unchecked_source(&renamed, PySourceType::Python)
+    let error = parse_unchecked_source(&renamed, PySourceType::Python)
         .errors()
         .first()
-    {
-        Some(error) => Err(error.clone()),
-        None => Ok(parsed.into_syntax()),
-    }
+        .cloned();
+    (parsed, error)
 }

@@ -1,8 +1,9 @@
 use crate::dict_guards::{Branch, Fact, KeyFlow, Outcome, keeps_keys};
 use crate::model::*;
-use crate::syntax::parse_module;
+use crate::syntax::parse_module_parsed;
 use crate::workspace::{SourceModule, WorkspaceConfig, resolve_relative_import};
 use ruff_python_ast::helpers::any_over_expr;
+use ruff_python_ast::token::{TokenKind, Tokens};
 use ruff_python_ast::{
     BoolOp, CmpOp, Comprehension, ExceptHandler, Expr, ModModule, Operator, Stmt, StmtClassDef,
     StmtFunctionDef, UnaryOp,
@@ -65,12 +66,12 @@ pub fn index_module_str(
     ws: &WorkspaceConfig,
 ) -> ModuleShard {
     let line_index = LineIndex::from_source_text(source_text);
-    let inline_suppressions = extract_inline_suppressions(source_text);
-
-    let parsed = parse_module(source_text);
-    let (ast_mod, outcome, error_detail) = match parsed {
-        Ok(module) => (module, ParseOutcome::Indexed, None),
-        Err(err) => {
+    let (parsed, parse_error) = parse_module_parsed(source_text);
+    let inline_suppressions =
+        extract_inline_suppressions(source_text, &line_index, parsed.tokens());
+    let (ast_mod, outcome, error_detail) = match parse_error {
+        None => (parsed.into_syntax(), ParseOutcome::Indexed, None),
+        Some(err) => {
             return ModuleShard {
                 module_name: module_name.to_string(),
                 file: rel_path.to_string(),
@@ -141,38 +142,64 @@ fn expand_suppression_check_aliases(raw: &str) -> Vec<String> {
     }
 }
 
-fn extract_inline_suppressions(source: &str) -> Vec<InlineSuppression> {
+fn extract_inline_suppressions(
+    source: &str,
+    line_index: &LineIndex,
+    tokens: &Tokens,
+) -> Vec<InlineSuppression> {
     let mut out = Vec::new();
-    for (idx, line) in source.lines().enumerate() {
-        let line_no = (idx + 1) as u32;
-        for marker in ["# pyrx: ignore", "# pyrex: ignore"] {
-            if let Some(pos) = line.find(marker) {
-                let rest = line[pos + marker.len()..].trim();
-                if let Some(bracketed) = rest.strip_prefix('[') {
-                    if let Some(end) = bracketed.find(']') {
-                        let inside = &bracketed[..end];
-                        let checks: Vec<String> = inside
-                            .split(',')
-                            .map(|s| s.trim())
-                            .filter(|s| !s.is_empty())
-                            .flat_map(expand_suppression_check_aliases)
-                            .collect();
-                        out.push(InlineSuppression {
-                            line: line_no,
-                            checks,
-                        });
-                        break;
-                    }
-                }
-                out.push(InlineSuppression {
-                    line: line_no,
-                    checks: Vec::new(),
-                });
-                break;
-            }
+    for token in tokens.iter() {
+        if token.kind() != TokenKind::Comment {
+            continue;
         }
+        let comment = &source[token.range()];
+        let Some(checks) = parse_suppression_comment(comment) else {
+            continue;
+        };
+        let line_no = line_index.line_column(token.start(), source).line.get() as u32;
+        out.push(InlineSuppression {
+            line: line_no,
+            checks,
+        });
     }
     out
+}
+
+fn parse_suppression_comment(comment: &str) -> Option<Vec<String>> {
+    if !comment.contains("ignore") {
+        return None;
+    }
+    let mut candidates: Vec<(usize, &str)> = Vec::new();
+    for marker in ["# pyrx: ignore", "# pyrex: ignore"] {
+        for (pos, _) in comment.match_indices(marker) {
+            candidates.push((pos, &comment[pos + marker.len()..]));
+        }
+    }
+    candidates.sort_by_key(|&(pos, _)| pos);
+    for (_, after) in candidates {
+        let trimmed_ws = after.trim_start_matches([' ', '\t']);
+        if let Some(bracketed) = trimmed_ws.strip_prefix('[') {
+            let Some(end) = bracketed.find(']') else {
+                continue;
+            };
+            let checks: Vec<String> = bracketed[..end]
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .flat_map(expand_suppression_check_aliases)
+                .collect();
+            if !checks.is_empty() {
+                return Some(checks);
+            }
+            continue;
+        }
+        // A bare `ignore` covers every check and may be followed by a reason. A longer word, such
+        // as `ignored` or `ignore-next-line`, is not this directive.
+        if !after.starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '-') {
+            return Some(Vec::new());
+        }
+    }
+    None
 }
 
 #[derive(Clone)]
