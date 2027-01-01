@@ -528,6 +528,68 @@ def unsuppressed_unused() -> int:
 }
 
 #[test]
+fn test_inline_suppression_ignores_strings_malformed_brackets_and_handles_cr_lines() {
+    let root = create_temp_workspace("check_suppression_boundaries");
+    let pkg = root.join("src").join("app");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(root.join("pyproject.toml"), "[project]\nname = \"app\"\n").unwrap();
+    fs::write(pkg.join("__init__.py"), "").unwrap();
+
+    fs::write(
+        pkg.join("mod_a.py"),
+        concat!(
+            "__all__ = [\"entry_fn\"]\n",
+            "HELP = \"Use # pyrx: ignore[dead-code] on unused helpers\"\n",
+            "def after_string_literal() -> int:\n    return 1\n",
+            "def unclosed_bracket() -> int:  # pyrx: ignore[uncentralized-env-access\n    return 2\n",
+            "def empty_brackets() -> int:  # pyrx: ignore[]\n    return 3\n",
+            "def prose_ignored() -> int:  # pyrx: ignored by upstream\n    return 4\n",
+            "def hyphen_directive() -> int:  # pyrx: ignore-next-line\n    return 5\n",
+            "def valid_multi() -> int:  # pyrx: ignore[semantic-clone, dead-code]\n    return 6\n",
+            "def valid_blanket() -> int:  # pyrx: ignore -- intentional\n    return 7\n",
+            "def valid_reason() -> int:  # pyrx: ignore generated code\n    return 8\n",
+            "def entry_fn() -> str:\n    return HELP\n",
+        ),
+    )
+    .unwrap();
+
+    fs::write(
+        pkg.join("cr_only.py"),
+        "__all__ = [\"cr_entry\"]\rdef cr_entry() -> int:\r    return 0\rdef cr_suppressed() -> int:  # pyrx: ignore[dead-code]\r    return 1\rdef cr_dead() -> int:\r    return 2\r",
+    )
+    .unwrap();
+
+    let sel = SourceSelectionOptions {
+        project_root: Some(root.clone()),
+        no_cache: true,
+        ..Default::default()
+    };
+    let idx = pyrx::bake_program_index(&sel, Vec::new(), 1).unwrap();
+    let cfg = ResolvedCheckConfig::load_and_resolve(&root, None, Some("dead-code")).unwrap();
+    let report = run_checks(&idx, &cfg, None, None);
+
+    let scopes: BTreeSet<&str> = report.findings.iter().map(|f| f.scope.as_str()).collect();
+    let expected: BTreeSet<&str> = [
+        "app.mod_a.after_string_literal",
+        "app.mod_a.unclosed_bracket",
+        "app.mod_a.empty_brackets",
+        "app.mod_a.prose_ignored",
+        "app.mod_a.hyphen_directive",
+        "app.cr_only.cr_dead",
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(
+        scopes, expected,
+        "Malformed brackets, prose, and string literals must not suppress dead-code, while CR comments must align with LineIndex; findings: {:?}",
+        report.findings
+    );
+    assert_eq!(report.summary.suppressed, 4);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn test_exception_contract_divergence_includes_base_contract_location() {
     let root = build_all_checks_repo();
     let sel = SourceSelectionOptions {
