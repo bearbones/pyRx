@@ -152,6 +152,31 @@ fn uv_members_use_specific_package_roots_and_discover_member_scripts() {
 }
 
 #[test]
+fn uv_discovers_scripts_and_package_roots_only_for_matching_members() {
+    let root = workspace(&[
+        (
+            "pyproject.toml",
+            "[tool.uv.workspace]\nmembers = ['packages/*']\n",
+        ),
+        (
+            "packages/core/pyproject.toml",
+            "[project.scripts]\napp = 'app:run'\n",
+        ),
+        ("packages/core/src/app.py", "def run(): pass\n"),
+        (
+            "tools/pyproject.toml",
+            "[project.scripts]\nclean = 'cleanup:run'\n",
+        ),
+        ("tools/src/cleanup.py", "def run(): pass\n"),
+    ]);
+    let idx = index(root.path());
+    assert_eq!(idx.meta.configured_entry_points, ["app:run"]);
+    assert!(idx.entity_by_qname.contains_key("app.run"));
+    // A nonmember's sources are still indexed relative to the workspace root.
+    assert!(idx.entity_by_qname.contains_key("tools.src.cleanup.run"));
+}
+
+#[test]
 fn deep_recursive_paths_are_analyzed_but_compactly_displayed() {
     let mut source = String::from("import time\nasync def serve():\n    f0()\n");
     for i in 0..60 {
