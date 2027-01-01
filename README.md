@@ -60,7 +60,7 @@ pyrx megascope diff --before old.pyrx --after new.pyrx --impact --pretty
 | `query-channels-for-function` | Channels a function sends to or receives from |
 | `analyze-dead-code` | Whole-program reachability analysis (including mutually-recursive dead subgraphs) |
 | `analyze-change-impact` | Reverse-BFS blast radius from modified symbols, files, or unified diffs |
-| `search-functions` | Search indexed Python entities by substring or glob pattern |
+| `search-functions` | Search indexed Python entities by case-insensitive substring |
 | `lookup-function` | Detailed entity metadata, signature, decorators, MRO, and raise sites |
 | `list-entry-points` | Discovered `[project.scripts]`, pytest, FastAPI/Click/Typer, `__all__`, `__init__.py`, and `SKILL.md` entry points |
 | `graph-summary` | Whole-program module, entity, call-edge, and import-edge statistics |
