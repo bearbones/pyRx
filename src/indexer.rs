@@ -1765,7 +1765,9 @@ impl<'a> ModuleAstIndexer<'a> {
                 let raw_callee = self.slice_range(call.func.range()).trim().to_string();
                 let resolved_callee = self.resolve_expr_callee(&call.func);
 
-                // Check for type cast wrapping env access (`int(os.getenv(...))`)
+                // Record the enclosing cast before setting the context for this call's arguments.
+                self.record_call_site(call, &raw_callee, &resolved_callee);
+
                 let prev_cast = self.cast_context.take();
                 if matches!(
                     raw_callee.as_str(),
@@ -1773,8 +1775,6 @@ impl<'a> ModuleAstIndexer<'a> {
                 ) {
                     self.cast_context = Some(raw_callee.clone());
                 }
-
-                self.record_call_site(call, &raw_callee, &resolved_callee);
 
                 // Await applies to this call, not to synchronous argument evaluation.
                 let enclosing_await_depth = self.await_depth;
