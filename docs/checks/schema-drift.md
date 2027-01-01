@@ -23,7 +23,7 @@ class UserProfile:
 # pkg/beta.py
 from dataclasses import dataclass
 
-@dataclass
+@dataclass  # reported: this schema differs from pkg.alpha.UserProfile
 class UserProfile:
     user_id: str      # Type conflict: int vs str
     email: str

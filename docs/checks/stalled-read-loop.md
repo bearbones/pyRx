@@ -42,6 +42,8 @@ def receive(sock, size):
     return data
 ```
 
+## Backward Seek Example
+
 A `seek_reread` example is
 [CVE-2026-113794](https://github.com/py-pdf/pypdf/security/advisories/GHSA-39mj-jf6j-2qj3) in `pypdf`:
 

@@ -31,14 +31,14 @@ class MemoryStorage(StorageBackend):
 from pkg.base import StorageBackend
 
 class DiskStorage(StorageBackend):
-    def fetch(self, key: str) -> str:
-        raise KeyError(key)  # Diverges from base contract 'pkg.base.StorageBackend.fetch' (pkg/base.py:2) and sibling MemoryStorage.fetch
+    def fetch(self, key: str) -> str:  # reported: differs from MemoryStorage.fetch
+        raise KeyError(key)
 ```
 
 ### Diagnostic Output
 
 ```text
-pkg/disk.py:5:5: error: [exception-contract-divergence] Override 'pkg.disk.DiskStorage.fetch' raises [KeyError] not raised by base contract 'pkg.base.StorageBackend.fetch' (pkg/base.py:2) or sibling implementations
+pkg/disk.py:4:5: error: [exception-contract-divergence] Method override 'pkg.disk.DiskStorage.fetch' raises [KeyError] not raised by base contract 'pkg.base.StorageBackend.fetch' (pkg/base.py:2) or sibling implementations
 ```
 
 ## How to Fix
