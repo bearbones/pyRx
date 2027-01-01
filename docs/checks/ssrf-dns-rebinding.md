@@ -18,8 +18,23 @@ Clients that look names up themselves:
 ## Example
 
 ```python
+import ipaddress
+import socket
+from urllib.parse import urlparse
+
+import requests
+
+def check_address(address: str) -> None:
+    if not ipaddress.ip_address(address).is_global:
+        raise ValueError("non-public address")
+
+def check_url(url: str) -> None:
+    host = urlparse(url).hostname
+    for info in socket.getaddrinfo(host, None):
+        check_address(info[4][0])
+
 def fetch(url: str) -> bytes:
-    check_url(url)              # resolves the host and rejects private addresses
+    check_url(url)
     return requests.get(url).content   # reported: resolves the host again
 ```
 
@@ -28,6 +43,8 @@ def fetch(url: str) -> bytes:
 Connect to an address that was checked. With `aiohttp`, for example, a resolver can apply the check to the addresses that the connection uses:
 
 ```python
+import aiohttp
+
 class PublicResolver(aiohttp.ThreadedResolver):
     async def resolve(self, host, port=0, family=socket.AF_INET):
         found = await super().resolve(host, port, family)
