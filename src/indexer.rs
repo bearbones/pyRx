@@ -1,7 +1,7 @@
 use crate::dict_guards::{Branch, Fact, KeyFlow, Outcome, keeps_keys};
 use crate::model::*;
 use crate::names::Bindings;
-use crate::syntax::parse_module_parsed;
+use crate::syntax::{index_lines, index_position, parse_module_parsed};
 use crate::workspace::{SourceModule, WorkspaceConfig, resolve_relative_import};
 use ruff_python_ast::helpers::any_over_expr;
 use ruff_python_ast::token::{TokenKind, Tokens};
@@ -20,26 +20,13 @@ pub fn index_module(src: &SourceModule, ws: &WorkspaceConfig) -> ModuleShard {
     let bytes = match fs::read(&src.abs_path) {
         Ok(b) => b,
         Err(e) => {
-            return ModuleShard {
-                module_name: src.module_name.clone(),
-                file: src.rel_path.clone(),
-                fingerprint: 0,
-                outcome: ParseOutcome::Failed,
-                error_detail: Some(format!("Failed to read file: {e}")),
-                entities: Vec::new(),
-                raw_calls: Vec::new(),
-                raw_contexts: Vec::new(),
-                imports: Vec::new(),
-                schemas: Vec::new(),
-                env_accesses: Vec::new(),
-                inline_suppressions: Vec::new(),
-                import_bindings: BTreeMap::new(),
-                dunder_all: None,
-                lock_acquisitions: BTreeMap::new(),
-                await_under_threading_lock: Vec::new(),
-                channels: Vec::new(),
-                function_returns: BTreeMap::new(),
-            };
+            return failed_module(
+                &src.module_name,
+                &src.rel_path,
+                0,
+                format!("Failed to read file: {e}"),
+                Vec::new(),
+            );
         }
     };
 
@@ -56,6 +43,35 @@ pub fn index_module(src: &SourceModule, ws: &WorkspaceConfig) -> ModuleShard {
     )
 }
 
+fn failed_module(
+    module_name: &str,
+    rel_path: &str,
+    fingerprint: u64,
+    error: String,
+    inline_suppressions: Vec<InlineSuppression>,
+) -> ModuleShard {
+    ModuleShard {
+        module_name: module_name.to_string(),
+        file: rel_path.to_string(),
+        fingerprint,
+        outcome: ParseOutcome::Failed,
+        error_detail: Some(error),
+        entities: Vec::new(),
+        raw_calls: Vec::new(),
+        raw_contexts: Vec::new(),
+        imports: Vec::new(),
+        schemas: Vec::new(),
+        env_accesses: Vec::new(),
+        inline_suppressions,
+        import_bindings: BTreeMap::new(),
+        dunder_all: None,
+        lock_acquisitions: BTreeMap::new(),
+        await_under_threading_lock: Vec::new(),
+        channels: Vec::new(),
+        function_returns: BTreeMap::new(),
+    }
+}
+
 /// Indexes Python source text directly (used by both filesystem indexing and unit tests).
 pub fn index_module_str(
     module_name: &str,
@@ -66,35 +82,28 @@ pub fn index_module_str(
     fingerprint: u64,
     ws: &WorkspaceConfig,
 ) -> ModuleShard {
-    let line_index = LineIndex::from_source_text(source_text);
+    let Some(line_index) = index_lines(source_text) else {
+        return failed_module(
+            module_name,
+            rel_path,
+            fingerprint,
+            "Source offsets or positions exceed the 32-bit index range".to_string(),
+            Vec::new(),
+        );
+    };
     let (parsed, parse_error) = parse_module_parsed(source_text);
     let inline_suppressions =
         extract_inline_suppressions(source_text, &line_index, parsed.tokens());
-    let (ast_mod, outcome, error_detail) = match parse_error {
-        None => (parsed.into_syntax(), ParseOutcome::Indexed, None),
-        Some(err) => {
-            return ModuleShard {
-                module_name: module_name.to_string(),
-                file: rel_path.to_string(),
-                fingerprint,
-                outcome: ParseOutcome::Failed,
-                error_detail: Some(format!("{err}")),
-                entities: Vec::new(),
-                raw_calls: Vec::new(),
-                raw_contexts: Vec::new(),
-                imports: Vec::new(),
-                schemas: Vec::new(),
-                env_accesses: Vec::new(),
-                inline_suppressions,
-                import_bindings: BTreeMap::new(),
-                dunder_all: None,
-                lock_acquisitions: BTreeMap::new(),
-                await_under_threading_lock: Vec::new(),
-                channels: Vec::new(),
-                function_returns: BTreeMap::new(),
-            };
-        }
-    };
+    if let Some(err) = parse_error {
+        return failed_module(
+            module_name,
+            rel_path,
+            fingerprint,
+            err.to_string(),
+            inline_suppressions,
+        );
+    }
+    let ast_mod = parsed.into_syntax();
 
     let mut indexer = ModuleAstIndexer::new(
         module_name,
@@ -111,8 +120,8 @@ pub fn index_module_str(
         module_name: module_name.to_string(),
         file: rel_path.to_string(),
         fingerprint,
-        outcome,
-        error_detail,
+        outcome: ParseOutcome::Indexed,
+        error_detail: None,
         entities: indexer.entities,
         raw_calls: indexer.calls,
         raw_contexts: indexer.contexts,
@@ -157,7 +166,8 @@ fn extract_inline_suppressions(
         let Some(checks) = parse_suppression_comment(comment) else {
             continue;
         };
-        let line_no = line_index.line_column(token.start(), source).line.get() as u32;
+        let (line_no, _) = index_position(line_index.line_column(token.start(), source))
+            .expect("comment starts are within the indexed source");
         out.push(InlineSuppression {
             line: line_no,
             checks,
@@ -318,7 +328,13 @@ impl<'a> ModuleAstIndexer<'a> {
 
     fn line_col(&self, offset: TextSize) -> (u32, u32) {
         let lc = self.line_index.line_column(offset, self.source);
-        (lc.line.get() as u32, lc.column.get() as u32)
+        index_position(lc).expect("index_lines checked the largest possible position")
+    }
+
+    fn next_context_id(&self) -> u32 {
+        // Each call, callback argument, decorator or empty with site has its
+        // own syntax in a source whose byte length fits in u32.
+        u32::try_from(self.contexts.len()).expect("more contexts than source bytes")
     }
 
     fn span_info(&self, range: TextRange) -> (u32, u32, u32, u32, u32, u32) {
@@ -507,7 +523,8 @@ impl<'a> ModuleAstIndexer<'a> {
             skeleton_hash: 0,
             skeleton_features: Vec::new(),
             normalized_skeleton: String::new(),
-            statement_count: module.body.len() as u32,
+            statement_count: u32::try_from(module.body.len())
+                .expect("more statements than source bytes"),
             raises: mod_frame.raises,
             broad_catches: mod_frame.broad_catches,
             returned_resources: mod_frame.returned_resources,
@@ -769,7 +786,7 @@ impl<'a> ModuleAstIndexer<'a> {
                 }
                 if self.contexts.len() == contexts_before && !self.with_stack.is_empty() {
                     let (_, col) = self.line_col(with_stmt.range.start());
-                    let context_id = self.contexts.len() as u32;
+                    let context_id = self.next_context_id();
                     let caller = self.current_scope().qualified_name.clone();
                     let exec_ctx = self.current_scope().execution_context;
                     self.contexts.push(CallSiteContext {
@@ -1347,7 +1364,8 @@ impl<'a> ModuleAstIndexer<'a> {
             skeleton_hash: 0,
             skeleton_features: Vec::new(),
             normalized_skeleton: String::new(),
-            statement_count: cls.body.len() as u32,
+            statement_count: u32::try_from(cls.body.len())
+                .expect("more statements than source bytes"),
             raises: cls_frame.raises,
             broad_catches: cls_frame.broad_catches,
             returned_resources: cls_frame.returned_resources,
@@ -2158,7 +2176,7 @@ impl<'a> ModuleAstIndexer<'a> {
     fn record_decorator_edge(&mut self, expr: &Expr, resolved_callee: &str, decorated_qname: &str) {
         let raw = self.slice_range(expr.range()).trim().to_string();
         let (sl, sc, _, _, bs, be) = self.span_info(expr.range());
-        let ctx_id = self.contexts.len() as u32;
+        let ctx_id = self.next_context_id();
         let exec_ctx = self.current_scope().execution_context;
         self.contexts.push(CallSiteContext {
             context_id: ctx_id,
@@ -2368,7 +2386,7 @@ impl<'a> ModuleAstIndexer<'a> {
         let caller = self.current_scope().qualified_name.clone();
         let exec_ctx = self.current_scope().execution_context;
         let is_awaited = self.await_depth > 0;
-        let ctx_id = self.contexts.len() as u32;
+        let ctx_id = self.next_context_id();
 
         self.contexts.push(CallSiteContext {
             context_id: ctx_id,
