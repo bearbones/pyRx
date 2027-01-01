@@ -231,6 +231,38 @@ fn offloaded_work_is_not_a_synchronous_blocking_path() {
 }
 
 #[test]
+fn baseline_covers_only_the_recorded_occurrences_before_patch_filtering() {
+    let original = "import os\nos.remove('old.tmp')\n";
+    let root = workspace(&[("cleanup.py", original)]);
+    let before = checks(&index(root.path()), "import-side-effects");
+    assert_eq!(before.findings.len(), 1);
+    let baseline = pyrx::check::build_baseline_file(&before.findings);
+
+    // Both calls have the same fingerprint. Only the second is new.
+    fs::write(
+        root.path().join("cleanup.py"),
+        format!("{original}os.remove('new.tmp')\n"),
+    )
+    .unwrap();
+    let idx = index(root.path());
+    let patch = "--- a/cleanup.py\n+++ b/cleanup.py\n@@ -2,0 +3 @@\n+os.remove('new.tmp')\n";
+    let mut cfg = ResolvedCheckConfig::default();
+    cfg.apply_spec_tokens(["import-side-effects"]).unwrap();
+    cfg.diff_lines_only = true;
+    let report = run_checks(&idx, &cfg, Some(&baseline), Some(patch));
+
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!(report.findings[0].line, 3);
+    assert_eq!(
+        report.findings[0].fingerprint,
+        before.findings[0].fingerprint
+    );
+    assert_eq!(report.summary.baselined, Some(1));
+    assert_eq!(report.summary.stale_baseline, Some(0));
+    assert_eq!(report.summary.outside_changes, Some(0));
+}
+
+#[test]
 fn patch_gate_keeps_cross_module_causes_and_supports_explicit_line_mode() {
     let idx = index(&fixture("async_service"));
     let patch = "diff --git a/worker.py b/worker.py\n--- a/worker.py\n+++ b/worker.py\n@@ -3,2 +3,2 @@\n def work():\n-    pass\n+    time.sleep(1)\n";
