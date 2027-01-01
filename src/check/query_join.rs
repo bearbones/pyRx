@@ -77,7 +77,8 @@ fn scan(
             .iter()
             .map(|(value, _)| module.text(*value))
             .collect();
-        let entities = std::iter::once(name).chain(texts).map(str::to_string);
+        let entities =
+            std::iter::once(name.to_string()).chain(texts.into_iter().map(|t| t.into_owned()));
         let mut finding = Finding::new(
             "unescaped-query-join",
             "raw_value",

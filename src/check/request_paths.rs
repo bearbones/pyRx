@@ -441,7 +441,9 @@ impl<'a> Paths<'a> {
             _ => return dotted(expr),
         };
         let key = string_literal(key)?;
-        let mapping = scope.module.text_of(mapping);
+        let mapping = dotted(mapping)
+            .map(std::borrow::Cow::Owned)
+            .unwrap_or_else(|| scope.module.text_of(mapping));
         self.is_request_value(scope, expr)
             .then(|| format!("{mapping}[{key}]"))
     }

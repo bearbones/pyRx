@@ -1,7 +1,10 @@
 //! The one entry point for parsing Python source.
+use ruff_python_ast::token::{TokenKind, Tokens};
 use ruff_python_ast::{ModModule, PySourceType};
 use ruff_python_parser::{ParseError, ParseErrorType, Parsed, parse_unchecked_source};
 use ruff_source_file::{LineColumn, LineIndex};
+use ruff_text_size::{Ranged, TextRange, TextSize};
+use std::borrow::Cow;
 
 /// Ruff uses u32 byte offsets. The index also needs one-based positions to fit
 /// in u32. Only EOF at the largest possible offset can exceed that range.
@@ -67,6 +70,141 @@ pub(crate) fn parse_module_parsed(source: &str) -> (Parsed<ModModule>, Option<Pa
         .first()
         .cloned();
     (parsed, error)
+}
+
+/// Extracts normalized source text for `range`, stripping comments and normalizing
+/// cross-line whitespace and CR/CRLF line endings so single-line, multiline, commented,
+/// and CRLF-encoded spellings of an expression produce identical text.
+pub(crate) fn clean_source_slice<'a>(
+    source: &'a str,
+    tokens: &Tokens,
+    range: TextRange,
+) -> Cow<'a, str> {
+    let start = range.start().to_usize().min(source.len());
+    let end = range.end().to_usize().min(source.len());
+    if start >= end {
+        return Cow::Borrowed("");
+    }
+    let (Ok(cs), Ok(ce)) = (TextSize::try_from(start), TextSize::try_from(end)) else {
+        return Cow::Borrowed(source[start..end].trim());
+    };
+    let clamped = TextRange::new(cs, ce);
+    let raw = source[clamped].trim();
+    if !raw.contains(['\r', '\n', '#']) {
+        return Cow::Borrowed(raw);
+    }
+
+    let slice = tokens.as_ref();
+    let first_idx = slice.partition_point(|t| t.end() <= clamped.start());
+    let mut out = String::with_capacity(raw.len());
+    let mut prev: Option<(TokenKind, TextSize)> = None;
+    let mut skipped_trivia = false;
+
+    for tok in &slice[first_idx..] {
+        if tok.start() >= clamped.end() {
+            break;
+        }
+        let kind = tok.kind();
+        if matches!(
+            kind,
+            TokenKind::Comment
+                | TokenKind::Newline
+                | TokenKind::NonLogicalNewline
+                | TokenKind::Indent
+                | TokenKind::Dedent
+                | TokenKind::EndOfFile
+        ) {
+            if prev.is_some() {
+                skipped_trivia = true;
+            }
+            continue;
+        }
+        let tok_start = tok.start().max(clamped.start());
+        let tok_end = tok.end().min(clamped.end());
+        if tok_start >= tok_end {
+            continue;
+        }
+        if let Some((prev_kind, prev_end)) = prev {
+            let gap = if prev_end <= tok_start {
+                &source[TextRange::new(prev_end, tok_start)]
+            } else {
+                ""
+            };
+            if !skipped_trivia && !gap.contains(['\r', '\n']) {
+                out.push_str(gap);
+            } else if needs_cross_line_space(prev_kind, kind) {
+                out.push(' ');
+            }
+        }
+        let piece = &source[TextRange::new(tok_start, tok_end)];
+        if piece.contains('\r') {
+            push_normalized_newlines(&mut out, piece);
+        } else {
+            out.push_str(piece);
+        }
+        prev = Some((kind, tok_end));
+        skipped_trivia = false;
+    }
+
+    Cow::Owned(out)
+}
+
+fn needs_cross_line_space(prev: TokenKind, curr: TokenKind) -> bool {
+    if matches!(
+        prev,
+        TokenKind::Lpar
+            | TokenKind::Lsqb
+            | TokenKind::Lbrace
+            | TokenKind::Dot
+            | TokenKind::Tilde
+            | TokenKind::Exclamation
+            | TokenKind::FStringStart
+            | TokenKind::FStringMiddle
+            | TokenKind::TStringStart
+            | TokenKind::TStringMiddle
+    ) {
+        return false;
+    }
+    if matches!(
+        curr,
+        TokenKind::Rpar
+            | TokenKind::Rsqb
+            | TokenKind::Rbrace
+            | TokenKind::Dot
+            | TokenKind::Comma
+            | TokenKind::Colon
+            | TokenKind::Semi
+            | TokenKind::Exclamation
+            | TokenKind::FStringMiddle
+            | TokenKind::FStringEnd
+            | TokenKind::TStringMiddle
+            | TokenKind::TStringEnd
+    ) {
+        return false;
+    }
+    if matches!(curr, TokenKind::Lpar | TokenKind::Lsqb)
+        && matches!(
+            prev,
+            TokenKind::Identifier | TokenKind::Rpar | TokenKind::Rsqb
+        )
+    {
+        return false;
+    }
+    true
+}
+
+fn push_normalized_newlines(out: &mut String, piece: &str) {
+    let mut chars = piece.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push('\n');
+        } else {
+            out.push(c);
+        }
+    }
 }
 
 #[cfg(all(test, target_pointer_width = "64"))]

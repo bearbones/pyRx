@@ -1326,3 +1326,346 @@ if __name__ == "__main__":
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn test_guard_and_with_lock_classification_ignores_comments_and_multiline_gaps() {
+    let root = create_temp_workspace("guard_and_lock_ast");
+    let pkg = root.join("src").join("app");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(root.join("pyproject.toml"), "[project]\nname = \"app\"\n").unwrap();
+    fs::write(pkg.join("__init__.py"), "").unwrap();
+
+    fs::write(
+        pkg.join("peer.py"),
+        r#"from .worker import run_worker
+
+class Peer:
+    pass
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        pkg.join("worker.py"),
+        r#"import asyncio
+import subprocess
+import typing
+
+if (
+    typing.
+    # type-only imports stay out of the runtime graph
+    TYPE_CHECKING
+):
+    import torch
+    from .peer import Peer
+
+READY = True
+if (
+    READY
+    # prose mentioning __name__ and "__main__" is not a main guard
+    and True
+):
+    subprocess.run(["true"])
+
+class PlainContext:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+async def run_worker() -> None:
+    with (
+        PlainContext(
+            # no lock is acquired here
+        )
+    ):
+        await asyncio.sleep(0)
+"#,
+    )
+    .unwrap();
+
+    let sel = SourceSelectionOptions {
+        project_root: Some(root.clone()),
+        no_cache: true,
+        ..Default::default()
+    };
+    let idx = pyrx::bake_program_index(&sel, Vec::new(), 1).unwrap();
+    let cfg = ResolvedCheckConfig::load_and_resolve(
+        &root,
+        None,
+        Some("heavy-import-leak,import-cycle,import-side-effects,lock-order-inversion"),
+    )
+    .unwrap();
+    let report = run_checks(&idx, &cfg, None, None);
+
+    let checks: Vec<&str> = report.findings.iter().map(|f| f.check.as_str()).collect();
+    assert_eq!(
+        checks,
+        vec!["import-side-effects"],
+        "Expected only import-side-effects (no false heavy-import-leak, import-cycle, or lock-order-inversion, and no comment-fabricated main guard); got: {:?}",
+        report.findings
+    );
+    assert!(
+        !idx.entities
+            .iter()
+            .any(|e| e.entry_point_kind.as_deref() == Some("main_guard")),
+        "Comments mentioning __name__/__main__ must not fabricate a main_guard entry point"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_crlf_and_multiline_comment_blank_line_invariance() {
+    let run_variant = |name: &str, files: &[(&str, String)]| {
+        let root = create_temp_workspace(name);
+        fs::write(root.join("pyproject.toml"), "[project]\nname = \"app\"\n").unwrap();
+        for (rel, content) in files {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, content.as_bytes()).unwrap();
+        }
+        let sel = SourceSelectionOptions {
+            project_root: Some(root.clone()),
+            no_cache: true,
+            ..Default::default()
+        };
+        let idx = pyrx::bake_program_index(&sel, Vec::new(), 1).unwrap();
+        let cfg = ResolvedCheckConfig::load_and_resolve(
+            &root,
+            None,
+            Some(
+                "schema-drift,uncentralized-env-access,unescaped-query-join,request-path-traversal",
+            ),
+        )
+        .unwrap();
+        let report = run_checks(&idx, &cfg, None, None);
+        let _ = fs::remove_dir_all(&root);
+        report
+    };
+
+    let lf_files: Vec<(&str, String)> = vec![
+        ("src/app/__init__.py", String::new()),
+        (
+            "src/app/config_a.py",
+            r#"import os
+from dataclasses import dataclass
+
+ROLES_A = os.getenv(
+    "SYNC_ROLES",
+    (
+        "reader",
+        "writer",
+    ),
+)
+
+@dataclass
+class OrderRecord:
+    tags: list[str]
+    payload: dict[
+        str,
+        int
+    ]
+"#
+            .to_string(),
+        ),
+        (
+            "src/app/config_b.py",
+            r#"import os
+from dataclasses import dataclass
+from fastapi import FastAPI, Request
+
+ROLES_B = os.getenv(
+    "SYNC_ROLES",
+    (
+        "reader",
+        "writer",
+    ),
+)
+
+@dataclass
+class OrderDto:
+    tags: list[
+        str
+    ]
+    payload: str
+
+def build_query(params: dict) -> str:
+    return "&".join([
+        f"filter={params[
+            'q'
+        ]}",
+    ])
+
+app = FastAPI()
+
+@app.get("/safe")
+def safe_download(req: Request) -> str:
+    if ".." in req.query_params["file"]:
+        return ""
+    target = os.path.join(
+        "uploads",
+        req
+        .query_params[
+            "file"
+        ],
+    )
+    with open(target) as fh:
+        return fh.read()
+
+@app.get("/unsafe")
+def unsafe_download(req: Request) -> str:
+    target = os.path.join(
+        "uploads",
+        req
+        .query_params[
+            "name"
+        ],
+    )
+    with open(target) as fh:
+        return fh.read()
+"#
+            .to_string(),
+        ),
+    ];
+
+    let crlf_files: Vec<(&str, String)> = lf_files
+        .iter()
+        .map(|(p, text)| (*p, text.replace('\n', "\r\n")))
+        .collect();
+
+    let commented_b = r#"import os
+from dataclasses import dataclass
+from fastapi import FastAPI, Request
+
+ROLES_B = os.getenv(
+    "SYNC_ROLES",
+    (
+        # default roles must match config_a
+
+        "reader",
+        "writer",
+    ),
+)
+
+@dataclass
+class OrderDto:
+    tags: list[
+        # element type
+        str
+    ]
+    payload: str
+
+def build_query(params: dict) -> str:
+    return "&".join([
+        f"filter={params[
+            # raw query key
+
+            'q'
+        ]}",
+    ])
+
+app = FastAPI()
+
+@app.get("/safe")
+def safe_download(req: Request) -> str:
+    if ".." in req.query_params["file"]:
+        return ""
+    target = os.path.join(
+        "uploads",
+        req
+        # guarded above
+        .query_params[
+            "file"
+        ],
+    )
+    with open(target) as fh:
+        return fh.read()
+
+@app.get("/unsafe")
+def unsafe_download(req: Request) -> str:
+    target = os.path.join(
+        "uploads",
+        req
+        # unguarded request parameter
+
+        .query_params[
+            "name"
+        ],
+    )
+    with open(target) as fh:
+        return fh.read()
+"#
+    .to_string();
+
+    let commented_files: Vec<(&str, String)> = vec![
+        lf_files[0].clone(),
+        lf_files[1].clone(),
+        ("src/app/config_b.py", commented_b),
+    ];
+
+    let rep_lf = run_variant("invariance_lf", &lf_files);
+    let rep_crlf = run_variant("invariance_crlf", &crlf_files);
+    let rep_commented = run_variant("invariance_commented", &commented_files);
+
+    // 1. LF and CRLF reports must match completely (fingerprints, entities, messages, lines, evidence).
+    assert_eq!(
+        pyrx::check::render_json_report(&rep_lf, true),
+        pyrx::check::render_json_report(&rep_crlf, true),
+        "CRLF and LF check reports must agree"
+    );
+
+    // 2. Guarded multiline `req.query_params["file"]` and matching `os.getenv` defaults must not fire.
+    let checks_and_scopes: Vec<(&str, &str)> = rep_lf
+        .findings
+        .iter()
+        .map(|f| (f.check.as_str(), f.scope.as_str()))
+        .collect();
+    assert_eq!(
+        checks_and_scopes,
+        vec![
+            ("schema-drift", "app.config_b.OrderDto"),
+            ("unescaped-query-join", "app.config_b.build_query"),
+            ("request-path-traversal", "app.config_b.unsafe_download"),
+        ],
+        "Unexpected findings on LF baseline: {:?}",
+        rep_lf.findings
+    );
+
+    // 3. Inserting blank lines and comments inside multiline expressions must preserve exact
+    // finding fingerprints, entities, and schema type comparisons (only shifting line numbers).
+    let sig = |rep: &pyrx::check::CheckRunReport| -> Vec<(String, String, Vec<String>, String)> {
+        rep.findings
+            .iter()
+            .map(|f| {
+                // Strip `:line` suffix on cross-reference locations so messages compare independent of shifted lines.
+                let msg_no_lines = f
+                    .message
+                    .split(".py:")
+                    .enumerate()
+                    .map(|(i, part)| {
+                        if i == 0 {
+                            part.to_string()
+                        } else {
+                            part.trim_start_matches(|c: char| c.is_ascii_digit())
+                                .to_string()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(".py:");
+                (
+                    f.check.clone(),
+                    f.fingerprint.clone(),
+                    f.entities.clone(),
+                    msg_no_lines,
+                )
+            })
+            .collect()
+    };
+    assert_eq!(
+        sig(&rep_lf),
+        sig(&rep_commented),
+        "Blank lines and comments inside multiline expressions changed findings"
+    );
+}
