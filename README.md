@@ -94,7 +94,7 @@ pyrx check --project . --baseline .pyrx-baseline.json --patch-file pr.diff
   - [`json-column-contains`](docs/checks/json-column-contains.md): SQLAlchemy `.contains()` with a dict or list on a `JSON` column, which compares text; only `JSONB` tests containment.
 - **Category B — Reachability & Dead Subgraphs**:
   - [`dead-code`](docs/checks/dead-code.md): Unreachable functions, classes, methods, and mutually-referencing dead helper subgraphs (recognizing `__all__`, `__init__.py` re-exports, Python dunder protocols, nested closures, and `[entry_points]` in `.pyrx.toml`).
-  - [`unused-parameter`](docs/checks/unused-parameter.md) *(legacy alias: `unused-parameter-cross-tu`)*: Internal function parameters unread in body or passed identical constants at every call site (exempting dunders, `Protocol`/`ABC`, stubs, and signal handlers; configurable via `unused-parameter.check_dunders` and `unused-parameter.check_constant_args`).
+  - [`unused-parameter`](docs/checks/unused-parameter.md) *(legacy alias: `unused-parameter-cross-tu`)*: Unread parameters or parameters passed the same constant at every known call site (at least two). Exempts overrides, dunders, `Protocol`/`ABC`, stubs and signal handlers by default. Configurable via `unused-parameter.check_dunders` and `unused-parameter.check_constant_args`.
   - [`zmq-pickle-receive`](docs/checks/zmq-pickle-receive.md): `recv_pyobj()` calls on ZeroMQ sockets with a network address; unpickling the message runs code chosen by its sender.
   - [`test-only-production-code`](docs/checks/test-only-production-code.md): Non-test symbols whose only callers across the entire repository live under `tests/`.
 - **Category C — Interprocedural Exception & Error Boundaries**:
