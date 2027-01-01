@@ -13,6 +13,8 @@ A call is reported when a module that imports `zmq` contains a `tcp://` address 
 ## Example
 
 ```python
+import zmq
+
 class Peer:
     def __init__(self, host: str, port: int) -> None:
         self.socket = zmq.Context.instance().socket(zmq.PULL)

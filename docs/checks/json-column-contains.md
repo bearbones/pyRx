@@ -14,12 +14,16 @@ The column may be declared in another module or a base class, with `Column`, `ma
 
 ```python
 # models.py
+from sqlalchemy import Column, JSON, String
+
 class User(Base):
     __tablename__ = "user"
     id = Column(String, primary_key=True)
     oauth = Column(JSON)
 
 # users.py
+from models import User
+
 def find_user(session, provider: str, sub: str) -> User | None:
     query = session.query(User)
     return query.filter(User.oauth.contains({provider: {"sub": sub}})).first()
