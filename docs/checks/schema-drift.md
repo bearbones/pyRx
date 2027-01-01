@@ -6,7 +6,9 @@
 
 ## What It Detects
 
-Detects `@dataclass`, `TypedDict`, `NamedTuple`, or Pydantic `BaseModel` schemas across modules that represent the same domain concept (matching class name or $\ge 75\%$ field overlap with $\ge 3$ shared fields) but diverge in field names or field type annotations.
+Detects `@dataclass`, `TypedDict`, `NamedTuple`, or Pydantic `BaseModel` schemas across modules that differ in field names or type annotations. The schemas must share at least two field names, and the shared names must account for at least 60% of all distinct field names in the two schemas combined.
+
+If the class names or their normalized stems match (e.g. `User` and `UserDTO`), one shared field name is enough and exact duplicates are also reported.
 
 ## Example
 
