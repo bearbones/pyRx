@@ -1,5 +1,6 @@
 use crate::dict_guards::{Branch, Fact, KeyFlow, Outcome, keeps_keys};
 use crate::model::*;
+use crate::names::Bindings;
 use crate::syntax::parse_module_parsed;
 use crate::workspace::{SourceModule, WorkspaceConfig, resolve_relative_import};
 use ruff_python_ast::helpers::any_over_expr;
@@ -1600,7 +1601,7 @@ impl<'a> ModuleAstIndexer<'a> {
         // Pre-scan nested function definitions inside `func.body` so forward references between
         // sibling nested functions resolve cleanly.
         let closure_locals = if self.scope_stack.iter().any(|s| !s.param_names.is_empty()) {
-            closure_locals(crate::names::Bindings::of(&func.body))
+            closure_locals(&Bindings::of(&func.body))
         } else {
             BTreeSet::new()
         };
@@ -1900,7 +1901,7 @@ impl<'a> ModuleAstIndexer<'a> {
                     key_flow: KeyFlow::default(),
                     param_names,
                     used_params: BTreeSet::new(),
-                    closure_locals: closure_locals(crate::names::Bindings::of_lambda(lam)),
+                    closure_locals: closure_locals(&Bindings::of_lambda(lam)),
                     comprehension_names: Vec::new(),
                     raises: Vec::new(),
                     broad_catches: Vec::new(),
@@ -1963,12 +1964,12 @@ impl<'a> ModuleAstIndexer<'a> {
             Expr::BoolOp(b) => {
                 // Later operands run only when the earlier ones did not short-circuit.
                 let continues_on = b.op == BoolOp::And;
-                let branch = self.current_scope().key_flow.enter();
+                let saved_len = self.current_scope().key_flow.enter_operand();
                 for v in &b.values {
                     self.visit_expr(v);
                     self.current_scope_mut().key_flow.assume(v, continues_on);
                 }
-                self.current_scope_mut().key_flow.leave_operand(branch);
+                self.current_scope_mut().key_flow.leave_operand(saved_len);
             }
             Expr::Named(n) => {
                 self.visit_expr(&n.value);
@@ -2660,10 +2661,10 @@ impl<'a> ModuleAstIndexer<'a> {
     }
 
     fn visit_expr_assuming(&mut self, expr: &Expr, fact: Fact) {
-        let branch = self.current_scope().key_flow.enter();
+        let saved_len = self.current_scope().key_flow.enter_operand();
         self.current_scope_mut().key_flow.assume_fact(fact);
         self.visit_expr(expr);
-        self.current_scope_mut().key_flow.leave_operand(branch);
+        self.current_scope_mut().key_flow.leave_operand(saved_len);
     }
 
     /// Marks the parameter that a read of `id` refers to: the nearest enclosing one that no
@@ -2828,7 +2829,7 @@ fn add_target_names(target: &Expr, names: &mut Vec<String>) {
 
 /// Names a nested function binds or declares `global`, so that reading them does not
 /// read a parameter of an enclosing function.
-fn closure_locals(names: crate::names::Bindings) -> BTreeSet<String> {
+fn closure_locals(names: &Bindings) -> BTreeSet<String> {
     names
         .assigned
         .union(&names.imported)
